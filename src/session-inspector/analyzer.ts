@@ -49,6 +49,46 @@ function snippet(block: PromptBlock | undefined): string | undefined {
   return block.preview || block.text?.slice(0, 120);
 }
 
+/** Find the first differing non-empty line between two block texts so the inline diff pinpoints the exact edit. */
+function firstChangedLineSnippets(
+  prevBlock: PromptBlock | undefined,
+  nextBlock: PromptBlock | undefined,
+): { beforePreview?: string; afterPreview?: string } {
+  if (prevBlock?.text && nextBlock?.text && prevBlock.text !== nextBlock.text) {
+    const leftLines = prevBlock.text.split(/\r?\n/);
+    const rightLines = nextBlock.text.split(/\r?\n/);
+    const maxLen = Math.max(leftLines.length, rightLines.length);
+    for (let i = 0; i < maxLen; i++) {
+      const l = leftLines[i]?.trim();
+      const r = rightLines[i]?.trim();
+      if (l !== r) {
+        return {
+          ...(l ? { beforePreview: l.slice(0, 140) } : {}),
+          ...(r ? { afterPreview: r.slice(0, 140) } : {}),
+        };
+      }
+    }
+  }
+  return {
+    beforePreview: snippet(prevBlock),
+    afterPreview: snippet(nextBlock),
+  };
+}
+
+/** Share of message-section blocks from `parent` that still appear at the start of `current`'s messages. */
+function messagePrefixOverlap(
+  parentBlocks: readonly PromptBlock[],
+  currentBlocks: readonly PromptBlock[],
+): number {
+  const leftMsgs = parentBlocks.filter(b => b.section === "messages");
+  const rightMsgs = currentBlocks.filter(b => b.section === "messages");
+  if (leftMsgs.length === 0) return 1;
+  const minLen = Math.min(leftMsgs.length, rightMsgs.length);
+  let shared = 0;
+  while (shared < minLen && leftMsgs[shared]!.contentHash === rightMsgs[shared]!.contentHash) shared++;
+  return shared / leftMsgs.length;
+}
+
 /**
  * Compare a candidate turn's wire-ordered blocks against a parent turn's blocks.
  * Uses contentHash (which strips moving `cache_control` markers) so normal sliding
@@ -167,6 +207,7 @@ export function computePrefixDivergence(
     ? findFirstChangedToolName(prevBlock, nextBlock)
     : undefined;
 
+  const diffPreviews = firstChangedLineSnippets(prevBlock, nextBlock);
   return {
     status: "diverged",
     parentTurnId: parent.id,
@@ -177,8 +218,8 @@ export function computePrefixDivergence(
     ...(firstDivergentToolName ? { firstDivergentToolName } : {}),
     reason,
     ...(settingsChanged ? { settingsChanged: true, settingsDiff } : {}),
-    beforePreview: snippet(prevBlock),
-    afterPreview: snippet(nextBlock),
+    ...(diffPreviews.beforePreview ? { beforePreview: diffPreviews.beforePreview } : {}),
+    ...(diffPreviews.afterPreview ? { afterPreview: diffPreviews.afterPreview } : {}),
     sharedPrefixBlocks: shared,
     parentTotalBlocks: parentTotal,
     overlapRatio,
@@ -273,11 +314,15 @@ export function placeTurnInTree(
   const prev = existingTurns[existingTurns.length - 1]!;
   const prevDiv = computePrefixDivergence(prev, candidate);
 
-  // Clean continuation or minor deviation -> stay on the same branch line
+  // Clean continuation or minor deviation -> stay on the same branch line.
+  // A system/tool prefix tweak while the conversation itself continues linearly still
+  // flags the red cache-break badge without splitting the timeline into a false branch.
+  const msgOverlap = messagePrefixOverlap(prev.blocks, candidate.blocks);
   const isMinorChange =
     prevDiv.status === "append-only"
     || prevDiv.status === "equal"
     || prevDiv.overlapRatio >= 0.75
+    || msgOverlap >= 0.75
     || prev.blocks.length < 4
     || (prevDiv.sharedPrefixBlocks >= prev.blocks.length - 1);
 
