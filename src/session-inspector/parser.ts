@@ -74,11 +74,15 @@ function sanitizeText(text: string, redact: boolean): { text: string; truncated:
 
 function makePreview(text: string | undefined, fallback: string): string {
   if (!text) return fallback;
-  const line = text
+  const lines = text
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map(l => l.trim())
-    .find(l => l.length > 0 && !l.startsWith("```")) ?? "";
+    .filter(l => l.length > 0 && !l.startsWith("```"));
+  // Prefer the first substantive line over XML metadata wrappers (e.g. `<acp ...>m00001</acp>`).
+  const line = lines.find(l => !/^<[\w:-]+(?:\s[^>]*)?>.*<\/[\w:-]+>$/.test(l) && !/^<\/?[\w:-]+(?:\s[^>]*)?>$/.test(l))
+    ?? lines[0]
+    ?? "";
   if (!line) return fallback;
   const clean = line.replace(/^#+\s*/, "").replace(/\s+/g, " ");
   return clean.length > PREVIEW_MAX_CHARS ? `${clean.slice(0, PREVIEW_MAX_CHARS - 1)}…` : clean;
