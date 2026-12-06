@@ -1130,6 +1130,18 @@
       ]
     },
     {
+      "path": "session-inspector.md",
+      "tier": 5,
+      "title": "Session Inspector",
+      "scope": "Opt-in local session prompt/context capture, wire-order parsing, cache breakpoint and prefix divergence analysis, and the Sessions dashboard tab.",
+      "documents": [
+        "src/session-inspector/",
+        "src/server/management/session-inspector-routes.ts",
+        "gui/src/pages/Sessions.tsx",
+        "gui/src/components/session-inspector/"
+      ]
+    },
+    {
       "path": "dashboard-and-usage.md",
       "tier": 5,
       "title": "Dashboard Surfaces And Usage",

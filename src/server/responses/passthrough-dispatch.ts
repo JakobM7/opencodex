@@ -1,4 +1,5 @@
 import { clientFacingModelText } from "../../lib/error-destination";
+import { recordSessionInspectorPayload } from "../../session-inspector/request-log-hook";
 import { providerAffinityGenerationIsCurrent } from "../../providers/api-key-selection";
 import { markProxyError } from "../../lib/client-error-body";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
@@ -394,6 +395,15 @@ export async function preparePassthroughExchange(
         headers: requestState.selectedForwardHeaders,
         providerName: route.providerName,
         translatorBudget,
+      });
+      recordSessionInspectorPayload(logCtx, {
+        body: request.body,
+        headers: request.headers,
+        endpointUrl: request.url,
+        provider: route.providerName,
+        model: parsed.modelId,
+        wireFormatHint: transportState.adapter.name,
+        payloadSource: "outbound",
       });
     } catch (error) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);

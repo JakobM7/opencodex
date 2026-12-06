@@ -13,6 +13,7 @@ export type Page =
   | "subagents"
   | "advisor"
   | "logs"
+  | "sessions"
   | "usage"
   | "storage"
   | "remote"
@@ -32,6 +33,7 @@ export const VALID_PAGES = new Set<Page>([
   "subagents",
   "advisor",
   "logs",
+  "sessions",
   "usage",
   "storage",
   "remote",

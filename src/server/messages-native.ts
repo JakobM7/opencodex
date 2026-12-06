@@ -1,4 +1,5 @@
 import { sealCredentialRefusal } from "./credential-recovery-attempt";
+import { recordSessionInspectorPayload } from "../session-inspector/request-log-hook";
 import { MessagesSseFrameContext, messagesSseEchoRenamedError, messagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
 import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
@@ -883,6 +884,15 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
                 String(input), physicalInit, { providerName: route.providerName, provider: activeProvider },
               )) as typeof fetch;
               localUpstream = isLocalUpstream(wire.url);
+              recordSessionInspectorPayload(logCtx, {
+                body: wire.body,
+                headers,
+                endpointUrl: wire.url,
+                provider: route.providerName,
+                model: route.modelId,
+                wireFormatHint: "anthropic",
+                payloadSource: "outbound",
+              });
               dispatched = await fetchWithHeaderTimeout(
                 wire.url,
                 applyUpstreamRecoveryInit({ ...init, method: "POST", headers, body: wire.body,

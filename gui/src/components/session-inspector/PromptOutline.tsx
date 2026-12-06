@@ -1,0 +1,205 @@
+import { useState } from "react";
+import { useI18n } from "../../i18n/shared";
+import { formatTokens } from "../../format-tokens";
+import { IconChevron } from "../../icons";
+import { cn } from "@/lib/utils";
+import type { CapturedTurn } from "./api";
+
+interface PromptOutlineProps {
+  turn: CapturedTurn;
+  activeAnchorId: string | null;
+  onJumpToAnchor: (anchorId: string, parentBlockId?: string) => void;
+}
+
+export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOutlineProps) {
+  const { t, locale } = useI18n();
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+
+  const toggleGroup = (id: string) => {
+    setCollapsedGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const diverged = turn.divergence.status === "diverged";
+  const divergentIdx = diverged ? turn.divergence.firstDivergentBlockIndex : undefined;
+  const cutoffIdx = turn.cacheCutoff.estimatedCutoffBlockIndex;
+  const cachedTokens = turn.cacheCutoff.cachedTokens;
+  const maxBlockTokens = Math.max(1, ...turn.blocks.map(b => b.estimatedTokens));
+
+  return (
+    <aside className="si-col si-col-outline" aria-label={t("sessions.outlineTitle")}>
+      <div className="si-col-head">
+        <span className="si-col-title">{t("sessions.outlineTitle")}</span>
+        <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+          ~{formatTokens(turn.totalEstimatedTokens, locale)}
+        </span>
+      </div>
+
+      {/* Quick Jump Actions for Cache Break & Cutoff */}
+      {(divergentIdx !== undefined || (cutoffIdx !== undefined && cachedTokens > 0)) && (
+        <div className="si-outline-jumps">
+          {divergentIdx !== undefined && turn.blocks[divergentIdx] && (
+            <button
+              type="button"
+              className="si-mini-btn si-mini-btn--danger"
+              onClick={() => onJumpToAnchor(turn.blocks[divergentIdx]!.id)}
+            >
+              {t("sessions.jumpToBreak")}
+            </button>
+          )}
+          {cutoffIdx !== undefined && cachedTokens > 0 && turn.blocks[cutoffIdx] && (
+            <button
+              type="button"
+              className="si-mini-btn si-mini-btn--cache"
+              onClick={() => onJumpToAnchor("si-cache-cutoff-marker")}
+            >
+              {t("sessions.jumpToCutoff")}
+            </button>
+          )}
+        </div>
+      )}
+
+      <nav className="si-col-scroll si-outline-scroll" aria-label={t("sessions.outlineTitle")}>
+        <ul className="si-outline-list">
+          {turn.blocks.map(block => {
+            const hasHeadings = (block.headings?.length ?? 0) > 0;
+            const hasTools = block.kind === "tool-definitions" && (block.tools?.length ?? 0) > 0;
+            const hasChildren = hasHeadings || hasTools;
+            // Default tools group collapsed if >8 tools so outline stays clean; headings expanded!
+            const defaultCollapsed = hasTools && (block.tools?.length ?? 0) > 8;
+            const isGroupCollapsed = collapsedGroups.has(block.id) ? !defaultCollapsed : defaultCollapsed;
+            const isDivergent = divergentIdx === block.index;
+            const isCutoff = cutoffIdx === block.index;
+            const isActive = activeAnchorId === block.id
+              || (block.headings?.some(h => h.id === activeAnchorId) ?? false);
+            const widthPct = Math.min(100, Math.max(4, Math.round((block.estimatedTokens / maxBlockTokens) * 100)));
+
+            return (
+              <li key={block.id} className="si-outline-node">
+                <div
+                  className={cn(
+                    "si-outline-row",
+                    isActive && "si-outline-row--active",
+                    isDivergent && "si-outline-row--diverged",
+                  )}
+                >
+                  {hasChildren ? (
+                    <button
+                      type="button"
+                      className="si-outline-chevron"
+                      onClick={() => toggleGroup(block.id)}
+                      aria-expanded={!isGroupCollapsed}
+                      aria-label={block.label}
+                    >
+                      <IconChevron className={cn("size-3 transition-transform", !isGroupCollapsed && "rotate-90")} />
+                    </button>
+                  ) : (
+                    <span className="si-outline-spacer" aria-hidden />
+                  )}
+
+                  <button
+                    type="button"
+                    className="si-outline-link"
+                    onClick={() => onJumpToAnchor(block.id)}
+                    title={block.preview}
+                  >
+                    <span className={cn("si-outline-dot", `si-outline-dot--${block.kind}`)} aria-hidden />
+                    <span className="si-outline-label">{block.label}</span>
+
+                    {isDivergent && (
+                      <span className="si-outline-badge si-outline-badge--danger" title={t("sessions.prefixChangedBadge")}>
+                        !
+                      </span>
+                    )}
+                    {block.cacheControl && (
+                      <span
+                        className="si-outline-badge si-outline-badge--cache"
+                        title={t("sessions.cacheBreakpointBadge", { ttl: block.cacheControl.ttl ?? "5m" })}
+                      >
+                        {block.cacheControl.ttl ?? "5m"}
+                      </span>
+                    )}
+                    <span className="si-outline-tok">{formatTokens(block.estimatedTokens, locale)}</span>
+                  </button>
+
+                  {/* Subtle proportional token-size bar */}
+                  <span
+                    aria-hidden
+                    className={cn(
+                      "si-outline-bar",
+                      isDivergent && "si-outline-bar--danger",
+                      block.cacheControl && "si-outline-bar--cache",
+                    )}
+                    style={{ width: `${widthPct}%` }}
+                  />
+                </div>
+
+                {/* Nested Markdown Headings (like AGENTS.md / Working principles / Environment) */}
+                {hasHeadings && !isGroupCollapsed && (
+                  <ul className="si-outline-sublist">
+                    {block.headings!.map(heading => (
+                      <li key={heading.id}>
+                        <button
+                          type="button"
+                          className={cn(
+                            "si-outline-sublink",
+                            `si-outline-lvl-${heading.level}`,
+                            activeAnchorId === heading.id && "si-outline-sublink--active",
+                          )}
+                          onClick={() => onJumpToAnchor(heading.id, block.id)}
+                          title={heading.title}
+                        >
+                          <span className="truncate">{heading.title}</span>
+                          {heading.estimatedTokens > 0 && (
+                            <span className="si-outline-tok">{formatTokens(heading.estimatedTokens, locale)}</span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {/* Nested Tool Names */}
+                {hasTools && !isGroupCollapsed && (
+                  <ul className="si-outline-sublist">
+                    {block.tools!.map((tool, ti) => (
+                      <li key={`${tool.name}-${ti}`}>
+                        <button
+                          type="button"
+                          className={cn(
+                            "si-outline-sublink si-outline-lvl-2",
+                            isDivergent && turn.divergence.firstDivergentToolName === tool.name && "text-danger font-semibold",
+                          )}
+                          onClick={() => onJumpToAnchor(block.id)}
+                          title={tool.description ?? tool.name}
+                        >
+                          <span className="truncate font-mono text-[11.5px]">{tool.name}</span>
+                          {tool.cacheControl && (
+                            <span className="si-outline-badge si-outline-badge--cache">{tool.cacheControl.ttl ?? "5m"}</span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {/* Estimated Cache Cutoff horizontal marker right in the outline */}
+                {isCutoff && cachedTokens > 0 && (
+                  <div className="si-outline-cutoff" title={t("sessions.cacheCutoffLabel", { tokens: formatTokens(cachedTokens, locale), pct: "" })}>
+                    <span className="si-outline-cutoff-rule" />
+                    <span className="si-outline-cutoff-text">~{formatTokens(cachedTokens, locale)}</span>
+                    <span className="si-outline-cutoff-rule" />
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </nav>
+    </aside>
+  );
+}

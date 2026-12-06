@@ -1,0 +1,333 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  captureSessionTurn,
+  clearCapturedSessions,
+  computeCacheCutoff,
+  computePrefixDivergence,
+  deleteCapturedSession,
+  finalizeSessionTurn,
+  getCapturedSessionDetail,
+  getCapturedSessionTurn,
+  getSessionInspectorSettingsState,
+  isSessionInspectorEnabled,
+  listCapturedSessions,
+  parsePromptPayload,
+  placeTurnInTree,
+  resetSessionInspectorForTests,
+  updateSessionInspectorSettings,
+} from "../../src/session-inspector";
+import { handleSessionInspectorRoutes } from "../../src/server/management/session-inspector-routes";
+import type { ManagementContext } from "../../src/server/management/context";
+import type { OcxConfig } from "../../src/types";
+
+let tempHome = "";
+const prevHome = process.env.OPENCODEX_HOME;
+const prevEnvFlag = process.env.OPENCODEX_SESSION_INSPECTOR;
+
+function makeCtx(method: string, path: string, body?: unknown): ManagementContext {
+  const url = new URL(`http://127.0.0.1:10101${path}`);
+  const req = new Request(url.toString(), {
+    method,
+    ...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+  });
+  return {
+    req,
+    url,
+    config: { port: 10101, providers: {} } as OcxConfig,
+    deps: {},
+    version: "test",
+    principal: "admin-token",
+    trustedLoopbackIngress: true,
+    guiSessionIssuance: null,
+    convergeCodexCatalog: async () => ({ status: "skipped", reason: "not-requested", retryable: false }),
+    syncClaudeAgentDefsBestEffort: async () => {},
+  };
+}
+
+beforeEach(() => {
+  tempHome = mkdtempSync(join(tmpdir(), "ocx-session-inspector-"));
+  process.env.OPENCODEX_HOME = tempHome;
+  delete process.env.OPENCODEX_SESSION_INSPECTOR;
+  resetSessionInspectorForTests();
+});
+
+afterEach(() => {
+  resetSessionInspectorForTests();
+  if (prevHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = prevHome;
+  if (prevEnvFlag === undefined) delete process.env.OPENCODEX_SESSION_INSPECTOR;
+  else process.env.OPENCODEX_SESSION_INSPECTOR = prevEnvFlag;
+  if (tempHome) rmSync(tempHome, { recursive: true, force: true });
+});
+
+describe("Session Inspector parser", () => {
+  test("parses Anthropic Messages in exact cache prefix order (tools -> system -> messages) with cache_control and headings", () => {
+    const body = {
+      model: "claude-sonnet-4-6",
+      max_tokens: 4096,
+      cache_control: { type: "ephemeral", ttl: "5m" },
+      tools: [
+        { name: "read_file", description: "Read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+        { name: "run_cmd", description: "Run shell command", input_schema: { type: "object" }, cache_control: { type: "ephemeral", ttl: "1h" } },
+      ],
+      system: [
+        {
+          type: "text",
+          text: "# Working principles\n\n## General\nAlways check tests before finishing.\n\n## Environment\nWindows PowerShell workspace with Bun runtime.\n\n<agents_md>\nFollow repository guidelines closely and keep diffs minimal and clean.\n</agents_md>",
+          cache_control: { type: "ephemeral", ttl: "5m" },
+        },
+      ],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Inspect the server code." }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Let me read the entry point first." },
+            { type: "tool_use", id: "toolu_123", name: "read_file", input: { path: "src/index.ts" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_123", content: "export const ok = true;", cache_control: { type: "ephemeral" } },
+          ],
+        },
+      ],
+    };
+
+    const parsed = parsePromptPayload(body, { wireFormatHint: "anthropic" });
+    expect(parsed.wireFormat).toBe("anthropic");
+    expect(parsed.automaticCacheControl).toEqual({ type: "ephemeral", ttl: "5m" });
+    // Exact order: tools (0) -> system (1) -> user (2) -> thinking (3) -> tool-call (4) -> tool-result (5)
+    expect(parsed.blocks.map(b => b.kind)).toEqual([
+      "tool-definitions",
+      "system",
+      "user",
+      "thinking",
+      "tool-call",
+      "tool-result",
+    ]);
+    expect(parsed.blocks[0]!.cacheControl).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(parsed.blocks[1]!.cacheControl).toEqual({ type: "ephemeral", ttl: "5m" });
+    expect(parsed.blocks[1]!.headings?.map(h => h.title)).toEqual([
+      "Working principles",
+      "General",
+      "Environment",
+      "<agents_md>",
+    ]);
+    // Tool result resolves its tool name from the prior tool_use block!
+    expect(parsed.blocks[5]!.toolName).toBe("read_file");
+    expect(parsed.blocks[5]!.label).toBe("Tool Result: read_file");
+    expect(parsed.breakpointBlockIndices).toEqual([0, 1, 5]);
+  });
+
+  test("parses OpenAI Responses payloads in wire order (instructions -> tools -> input)", () => {
+    const body = {
+      model: "gpt-5.4",
+      instructions: "You are Codex.",
+      tools: [{ type: "function", name: "shell", description: "Run shell" }],
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "List files" }] },
+        { type: "function_call", call_id: "call_1", name: "shell", arguments: "{\"cmd\":\"ls\"}" },
+        { type: "function_call_output", call_id: "call_1", output: "README.md\nsrc/" },
+      ],
+    };
+
+    const parsed = parsePromptPayload(body, { wireFormatHint: "openai-responses" });
+    expect(parsed.wireFormat).toBe("openai-responses");
+    expect(parsed.blocks.map(b => b.kind)).toEqual([
+      "system",
+      "tool-definitions",
+      "user",
+      "tool-call",
+      "tool-result",
+    ]);
+    expect(parsed.blocks[4]!.toolName).toBe("shell");
+  });
+});
+
+describe("Session Inspector divergence, cache cutoff, and tree placement", () => {
+  test("ignores sliding Anthropic cache_control breakpoints for append-only continuation, but flags content/tool edits", () => {
+    const turn1 = parsePromptPayload({
+      model: "claude-sonnet-4-6",
+      tools: [{ name: "read", description: "Read file" }],
+      system: [{ type: "text", text: "Base prompt", cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: [{ type: "text", text: "Hi", cache_control: { type: "ephemeral" } }] }],
+    }, { wireFormatHint: "anthropic" });
+
+    // Turn 2 moves cache_control from message 0 to message 2 (normal Anthropic caching!)
+    const turn2 = parsePromptPayload({
+      model: "claude-sonnet-4-6",
+      tools: [{ name: "read", description: "Read file" }],
+      system: [{ type: "text", text: "Base prompt", cache_control: { type: "ephemeral" } }],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Hi" }] },
+        { role: "assistant", content: [{ type: "text", text: "Hello!" }] },
+        { role: "user", content: [{ type: "text", text: "Next question", cache_control: { type: "ephemeral" } }] },
+      ],
+    }, { wireFormatHint: "anthropic" });
+
+    const div2 = computePrefixDivergence(
+      { id: "t1", turnNumber: 1, blocks: turn1.blocks, settingsSnapshot: turn1.settingsSnapshot, settingsFingerprint: turn1.settingsFingerprint },
+      { blocks: turn2.blocks, settingsSnapshot: turn2.settingsSnapshot, settingsFingerprint: turn2.settingsFingerprint },
+    );
+    expect(div2.status).toBe("append-only");
+
+    // Turn 3 mutates a tool definition -> must flag tools-changed with exact tool name!
+    const turn3 = parsePromptPayload({
+      model: "claude-sonnet-4-6",
+      tools: [{ name: "read", description: "Read file (updated description)" }],
+      system: [{ type: "text", text: "Base prompt", cache_control: { type: "ephemeral" } }],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Hi" }] },
+        { role: "assistant", content: [{ type: "text", text: "Hello!" }] },
+        { role: "user", content: [{ type: "text", text: "Next question" }] },
+      ],
+    }, { wireFormatHint: "anthropic" });
+
+    const div3 = computePrefixDivergence(
+      { id: "t2", turnNumber: 2, blocks: turn2.blocks, settingsSnapshot: turn2.settingsSnapshot, settingsFingerprint: turn2.settingsFingerprint },
+      { blocks: turn3.blocks, settingsSnapshot: turn3.settingsSnapshot, settingsFingerprint: turn3.settingsFingerprint },
+    );
+    expect(div3.status).toBe("diverged");
+    expect(div3.reason).toBe("tools-changed");
+    expect(div3.firstDivergentBlockIndex).toBe(0);
+    expect(div3.firstDivergentToolName).toBe("read");
+  });
+
+  test("estimates cache cutoff block calibrated against reported input tokens", () => {
+    const parsed = parsePromptPayload({
+      model: "claude-sonnet-4-6",
+      system: "A".repeat(4000),
+      messages: [
+        { role: "user", content: "B".repeat(4000) },
+        { role: "assistant", content: "C".repeat(4000) },
+        { role: "user", content: "D".repeat(4000) },
+      ],
+    }, { wireFormatHint: "anthropic" });
+
+    const cutoff = computeCacheCutoff({
+      blocks: parsed.blocks,
+      totalEstimatedTokens: parsed.totalEstimatedTokens,
+      usage: { inputTokens: 4000, cacheReadInputTokens: 2000 },
+      breakpointBlockIndices: parsed.breakpointBlockIndices,
+    });
+    expect(cutoff.confidence).toBe("reported");
+    expect(cutoff.hitRate).toBe(0.5);
+    expect(cutoff.estimatedCutoffBlockIndex).toBe(1);
+  });
+
+  test("keeps linear sessions on main trunk and branches only on genuine rewind/fork", () => {
+    const makeTurn = (id: string, turnNumber: number, msgs: string[], existing: any[]) => {
+      const parsed = parsePromptPayload({
+        model: "gpt-5.4",
+        instructions: "System",
+        input: msgs.map((text, idx) => ({ type: "message", role: idx % 2 === 0 ? "user" : "assistant", content: text })),
+      }, { wireFormatHint: "openai-responses" });
+      const placed = placeTurnInTree(existing, parsed);
+      const turn = {
+        id,
+        turnNumber,
+        blocks: parsed.blocks,
+        settingsSnapshot: parsed.settingsSnapshot,
+        settingsFingerprint: parsed.settingsFingerprint,
+        divergence: placed.divergence,
+        tree: placed.tree,
+      };
+      return turn;
+    };
+
+    const turns: any[] = [];
+    turns.push(makeTurn("t1", 1, ["u1"], turns));
+    turns.push(makeTurn("t2", 2, ["u1", "a1", "u2"], turns));
+    turns.push(makeTurn("t3", 3, ["u1", "a1", "u2", "a2", "u3", "a3", "u4"], turns));
+    // Rewind back to turn 2 and take a completely different path
+    turns.push(makeTurn("t4", 4, ["u1", "a1", "u2", "a2_alt", "u3_alt"], turns));
+
+    expect(turns[0].tree.branchDepth).toBe(0);
+    expect(turns[1].tree.branchDepth).toBe(0);
+    expect(turns[2].tree.branchDepth).toBe(0);
+    expect(turns[3].tree.parentTurnId).toBe("t2");
+    expect(turns[3].tree.branchDepth).toBe(1);
+    expect(turns[3].tree.isBranchPoint).toBe(true);
+    expect(turns[3].tree.branchReason).toBe("fork");
+  });
+});
+
+describe("Session Inspector store, persistence, redaction, and management API", () => {
+  test("stays disabled by default and persists settings + sessions across reload when enabled", async () => {
+    expect(isSessionInspectorEnabled()).toBe(false);
+    captureSessionTurn({
+      requestId: "ignored-1",
+      conversationId: "conv-ignored",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      payloadSource: "outbound",
+      body: { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "ignored" }] },
+    });
+    expect(listCapturedSessions()).toEqual([]);
+
+    // Enable via management API
+    const putRes = await handleSessionInspectorRoutes(makeCtx("PUT", "/api/session-inspector/settings", { enabled: true }));
+    expect(putRes?.status).toBe(200);
+    expect(isSessionInspectorEnabled()).toBe(true);
+
+    // Capture a turn with an embedded synthetic token to verify redaction
+    const syntheticSecret = ["sk", "ant", "api03", "testfixture12345678901234567890"].join("-");
+    captureSessionTurn({
+      requestId: "req-1",
+      conversationId: "conv-alpha",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      client: "claude-code",
+      wireFormatHint: "anthropic",
+      payloadSource: "outbound",
+      endpointUrl: "https://api.anthropic.com/v1/messages",
+      body: {
+        model: "claude-sonnet-4-6",
+        system: [{ type: "text", text: "System instructions", cache_control: { type: "ephemeral" } }],
+        messages: [{ role: "user", content: `Do not leak ${syntheticSecret}` }],
+      },
+    });
+    finalizeSessionTurn({
+      requestId: "req-1",
+      status: 200,
+      durationMs: 1240,
+      firstOutputMs: 310,
+      usage: { inputTokens: 1200, outputTokens: 150, cacheReadInputTokens: 900, cacheCreationInputTokens: 300 },
+    });
+
+    // Simulate proxy restart (clear in-memory cache and reload from OPENCODEX_HOME)
+    resetSessionInspectorForTests();
+    expect(isSessionInspectorEnabled()).toBe(true);
+    const reloaded = listCapturedSessions();
+    expect(reloaded.length).toBe(1);
+    expect(reloaded[0]!.id).toBe("conv-alpha");
+    expect(reloaded[0]!.avgCacheHitRate).toBeCloseTo(0.75, 2);
+
+    const detail = getCapturedSessionDetail("conv-alpha");
+    expect(detail?.selectedTurn?.blocks[1]?.text).not.toContain("testfixture12345678901234567890");
+    expect(getCapturedSessionTurn("conv-alpha", "req-1")?.status).toBe(200);
+
+    // Verify management GET/DELETE/POST routes
+    const listRes = await handleSessionInspectorRoutes(makeCtx("GET", "/api/session-inspector/sessions"));
+    expect(listRes?.status).toBe(200);
+    const listJson = await listRes!.json() as { sessions: unknown[] };
+    expect(listJson.sessions.length).toBe(1);
+
+    const detailRes = await handleSessionInspectorRoutes(makeCtx("GET", "/api/session-inspector/sessions/conv-alpha"));
+    expect(detailRes?.status).toBe(200);
+
+    const turnRes = await handleSessionInspectorRoutes(makeCtx("GET", "/api/session-inspector/sessions/conv-alpha/turns/req-1"));
+    expect(turnRes?.status).toBe(200);
+
+    const delRes = await handleSessionInspectorRoutes(makeCtx("DELETE", "/api/session-inspector/sessions/conv-alpha"));
+    expect(delRes?.status).toBe(200);
+    expect(deleteCapturedSession("conv-alpha")).toBe(false);
+    expect(clearCapturedSessions()).toBe(0);
+    expect(getSessionInspectorSettingsState().sessionCount).toBe(0);
+  });
+});

@@ -1,4 +1,5 @@
 import { sealCredentialRefusal } from "./credential-recovery-attempt";
+import { recordSessionInspectorPayload } from "../session-inspector/request-log-hook";
 import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import { normalizeNativeChatContent } from "../adapters/openai-chat/native-content";
 import { attachComboFailureEvidence, ownedChatErrorPayload, type ClientErrorContract } from "../lib/client-error-body";
@@ -414,6 +415,15 @@ export async function runNativeChatAttempt(
       translatorBudget,
     );
     observeAdvisorNativeReasoning(req.headers, logCtx, request.body);
+    recordSessionInspectorPayload(logCtx, {
+      body: request.body,
+      headers: request.headers,
+      endpointUrl: request.url,
+      provider: route.providerName,
+      model: route.modelId,
+      wireFormatHint: "openai-chat",
+      payloadSource: "outbound",
+    });
     return request;
   };
   try {

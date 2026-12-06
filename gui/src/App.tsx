@@ -9,6 +9,7 @@ import Models from "./pages/Models";
 import Advisor from "./pages/Advisor";
 import Subagents from "./pages/Subagents";
 import Logs from "./pages/Logs";
+import Sessions from "./pages/Sessions";
 import Usage from "./pages/Usage";
 import Storage from "./pages/Storage";
 import CodexSet from "./pages/CodexSet";
@@ -65,6 +66,7 @@ const PAGE_TKEY: Record<Page, TKey> = {
   subagents: "nav.subagents",
   advisor: "nav.advisor",
   logs: "nav.logs",
+  sessions: "nav.sessions",
   usage: "nav.usage",
   storage: "nav.storage",
   remote: "nav.remote",
@@ -700,6 +702,7 @@ export default function App() {
                 {page === "subagents" && <Subagents key={sharedBase} apiBase={sharedBase} />}
                 {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
                 {page === "logs" && <Logs apiBase={sharedBase} />}
+                {page === "sessions" && <Sessions key={sharedBase} apiBase={sharedBase} />}
                 {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
                 {page === "storage" && <Storage apiBase={sharedBase} />}
                 {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} diagnosticsApiBase={targets.link ? machineBase : sharedBase} sessionReady={sharedSessionReady}

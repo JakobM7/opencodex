@@ -1,0 +1,251 @@
+/**
+ * Session Inspector shared data contracts.
+ *
+ * Opt-in local prompt/context inspection for active and recent sessions:
+ * captures wire-ordered prompt blocks, Anthropic cache breakpoints, prefix
+ * divergence diagnostics, and estimated cache cutoffs.
+ */
+
+export type WireFormat =
+  | "anthropic"
+  | "openai-responses"
+  | "openai-chat"
+  | "google"
+  | "generic";
+
+export type PromptBlockSection = "tools" | "system" | "instructions" | "messages";
+
+export type PromptBlockKind =
+  | "tool-definitions"
+  | "system"
+  | "developer"
+  | "user"
+  | "assistant"
+  | "thinking"
+  | "tool-call"
+  | "tool-result"
+  | "image"
+  | "other";
+
+export interface CacheBreakpointInfo {
+  type: string;
+  ttl?: string;
+}
+
+export interface PromptSectionHeading {
+  id: string;
+  level: 1 | 2 | 3;
+  title: string;
+  charOffset: number;
+  estimatedTokens: number;
+}
+
+export interface PromptToolDefinition {
+  name: string;
+  description?: string;
+  schema?: unknown;
+  cacheControl?: CacheBreakpointInfo;
+  estimatedTokens: number;
+  contentHash: string;
+}
+
+export interface PromptBlock {
+  id: string;
+  index: number;
+  section: PromptBlockSection;
+  sectionIndex: number;
+  kind: PromptBlockKind;
+  role?: string;
+  label: string;
+  toolName?: string;
+  toolCallId?: string;
+  toolCount?: number;
+  tools?: PromptToolDefinition[];
+  text?: string;
+  preview: string;
+  rawData?: unknown;
+  headings?: PromptSectionHeading[];
+  cacheControl?: CacheBreakpointInfo;
+  estimatedTokens: number;
+  cumulativeEstimatedTokens: number;
+  /** Content-only hash (ignores moving cache_control markers). */
+  contentHash: string;
+  /** Wire hash (includes cache_control markers). */
+  wireHash: string;
+  truncated?: boolean;
+}
+
+export type PrefixDivergenceStatus = "first" | "append-only" | "equal" | "diverged";
+
+export type PrefixDivergenceReason =
+  | "system-changed"
+  | "tools-changed"
+  | "message-edited"
+  | "message-removed"
+  | "settings-changed"
+  | "compacted";
+
+export interface SettingsDiffEntry {
+  field: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface PrefixDivergence {
+  status: PrefixDivergenceStatus;
+  parentTurnId?: string;
+  parentTurnNumber?: number;
+  firstDivergentBlockIndex?: number;
+  firstDivergentSection?: PromptBlockSection;
+  firstDivergentLabel?: string;
+  firstDivergentToolName?: string;
+  reason?: PrefixDivergenceReason;
+  settingsChanged?: boolean;
+  settingsDiff?: SettingsDiffEntry[];
+  beforePreview?: string;
+  afterPreview?: string;
+  sharedPrefixBlocks: number;
+  parentTotalBlocks: number;
+  overlapRatio: number;
+}
+
+export interface CacheCutoffEstimate {
+  cachedTokens: number;
+  cacheWriteTokens?: number;
+  totalInputTokens?: number;
+  hitRate?: number;
+  estimatedCutoffBlockIndex?: number;
+  estimatedCutoffPercentInBlock?: number;
+  confidence: "reported" | "none";
+  automaticCacheControl?: CacheBreakpointInfo;
+  breakpointBlockIndices: number[];
+}
+
+export interface TurnTreePosition {
+  parentTurnId: string | null;
+  branchId: string;
+  branchDepth: number;
+  isBranchPoint: boolean;
+  branchReason?: "fork" | "compacted" | "diverged";
+}
+
+export interface CapturedTurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  cacheReadInputTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  reasoningOutputTokens?: number;
+}
+
+export interface CapturedTurn {
+  id: string;
+  turnNumber: number;
+  timestamp: number;
+  completedAt?: number;
+  inFlight: boolean;
+  status?: number;
+  durationMs?: number;
+  firstOutputMs?: number;
+  provider: string;
+  model: string;
+  wireModel?: string;
+  client?: string;
+  inboundProtocol?: string;
+  wireFormat: WireFormat;
+  payloadSource: "outbound" | "inbound-fallback";
+  endpointPath?: string;
+  usage?: CapturedTurnUsage;
+  requestMetadata: Record<string, unknown>;
+  settingsSnapshot: Record<string, unknown>;
+  settingsFingerprint: string;
+  blocks: PromptBlock[];
+  totalEstimatedTokens: number;
+  divergence: PrefixDivergence;
+  cacheCutoff: CacheCutoffEstimate;
+  tree: TurnTreePosition;
+  rawBodyJson?: string;
+  rawBodyTruncated?: boolean;
+}
+
+/** Compact turn node for the session timeline/tree sidebar. */
+export interface CapturedTurnSummary {
+  id: string;
+  turnNumber: number;
+  timestamp: number;
+  completedAt?: number;
+  inFlight: boolean;
+  status?: number;
+  durationMs?: number;
+  provider: string;
+  model: string;
+  wireFormat: WireFormat;
+  blockCount: number;
+  totalEstimatedTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
+  cacheHitRate?: number;
+  breakpointCount: number;
+  automaticCache: boolean;
+  divergence: PrefixDivergence;
+  tree: TurnTreePosition;
+  lastUserPreview?: string;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  client?: string;
+  providers: string[];
+  models: string[] ;
+  wireFormats: WireFormat[];
+  startedAt: number;
+  lastActivityAt: number;
+  active: boolean;
+  inFlightCount: number;
+  turnCount: number;
+  branchCount: number;
+  cacheBreakCount: number;
+  latestInputTokens?: number;
+  totalInputTokens: number;
+  totalCacheReadTokens: number;
+  totalCacheWriteTokens: number;
+  avgCacheHitRate?: number;
+  conversationId?: string;
+}
+
+export interface SessionDetailResponse {
+  summary: SessionSummary;
+  turns: CapturedTurnSummary[];
+  selectedTurn?: CapturedTurn;
+}
+
+export interface SessionInspectorSettings {
+  enabled: boolean;
+  persistToDisk: boolean;
+  maxSessions: number;
+  maxTurnsPerSession: number;
+  maxDiskMb: number;
+  redactSecrets: boolean;
+}
+
+export interface SessionInspectorSettingsState {
+  settings: SessionInspectorSettings;
+  effectiveEnabled: boolean;
+  envForced: boolean;
+  sessionCount: number;
+  activeSessionCount: number;
+  storageBytes: number;
+}
+
+export const DEFAULT_SESSION_INSPECTOR_SETTINGS: SessionInspectorSettings = {
+  enabled: false,
+  persistToDisk: true,
+  maxSessions: 40,
+  maxTurnsPerSession: 120,
+  maxDiskMb: 64,
+  redactSecrets: true,
+};

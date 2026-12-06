@@ -271,6 +271,13 @@ async function handleConnectionStatusRoutesOnDemand(ctx: ManagementContext): Pro
   return handleConnectionStatusRoutes(ctx);
 }
 
+/** Lazy: opt-in Session Inspector routes stay off unrelated management requests. */
+async function handleSessionInspectorRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/session-inspector")) return null;
+  const { handleSessionInspectorRoutes } = await import("./management/session-inspector-routes");
+  return handleSessionInspectorRoutes(ctx);
+}
+
 export async function handleManagementAPI(
   req: Request,
   url: URL,
@@ -398,6 +405,7 @@ export async function handleManagementAPI(
     ??     (await handleNativeReasoningRetentionRoutes(ctx))
     ??     (await handleStorageLogGuardRoutes(ctx))
     ??     (await handleLogsUsageRoutes(ctx))
+    ??     (await handleSessionInspectorRoutesOnDemand(ctx))
     ??     (await handleRequestHistoryRoutes(ctx))
     ??     (await handleQuotaResetRoutesOnDemand(ctx))
     ??     (await handleLowQuotaRoutesOnDemand(ctx))
