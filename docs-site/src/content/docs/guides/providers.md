@@ -298,6 +298,15 @@ eligible Enterprise accounts. Cloud Code Assist serves Argon only to the Antigra
 OpenCodex sends every Gemini 4 model request and model discovery with the CLI User-Agent
 (`antigravity/cli/1.3.4`) and keeps the IDE User-Agent for every other model. Gemini 4 Hydrogen (low, medium, high by default, and xhigh) appears on `google-antigravity` only when your account's model list includes it, each level mapping to its `gemini-4-hydrogen-*` wire model; requesting `max` or `ultra` also selects xhigh.
 
+The `google` preset lists Gemini 4 Neon, Hydrogen, Carbon and Argon, Gemini 3.8 Flash, Gemini 3.6
+Flash, Gemini 3.5 Flash-Lite and Gemini 3.1 Pro Preview, and defaults to `gemini-3.6-flash`.
+Google no longer offers `gemini-3.5-flash` or `gemini-3.7-flash` in AI Studio and routes their
+endpoints to `gemini-3.6-flash` and `gemini-3.8-flash`
+([deprecations](https://ai.google.dev/gemini-api/docs/deprecations), checked 2026-11-26), so new
+installs no longer list them. A saved model list keeps them, and a saved selection keeps working. Usage estimates for Gemini 4 Argon and
+Carbon use Google's list rate of $4 input, $20 output and $0.20 cached input per million tokens.
+The introductory rate that runs through November 30, 2026 is not applied.
+
 Vertex AI model discovery, its credential rules and how Vertex Gemini 3+ models (including Gemini 4 Argon, Carbon, Hydrogen and Neon)
 receive tool images are described in [Google Vertex AI](/guides/google-vertex/).
 
@@ -507,7 +516,9 @@ endpoint migrate to `kimi-k3.1-pro`, refreshing old built-in context and reasoni
 preserving explicit overrides. Custom destinations keep their saved selections. `kimi-k2.6` and
 `kimi-k2.7-code` (including highspeed) remain selectable for existing users: Moonshot closes the
 K2 series to new accounts on 2026-10-31 and plans to retire it by the end of December 2026; see the
-[Kimi API model list](https://platform.kimi.ai/docs/models.md) (checked 2026-10-28).
+[Kimi API model list](https://platform.kimi.ai/docs/models.md) (checked 2026-10-28) and the
+[Kimi API pricing page](https://platform.kimi.ai/docs/pricing/chat), which still states that plan on
+2026-11-26. The seeds keep both ids until Moonshot publishes the retirement date.
 
 A custom `openai-chat` provider can opt in when its upstream documents support for
 `prompt_cache_key`:
@@ -815,6 +826,18 @@ are on the [API-key catalog](/guides/api-key-catalog/) page. Its sections:
 - [GPT-5.6 preview paths](/guides/api-key-catalog/#gpt-56-preview-paths)
 - [Ollama Cloud](/guides/api-key-catalog/#ollama-cloud)
 
+### RunAPI
+
+[RunAPI](https://runapi.host/register?aff=5RJC) is a Standard sponsor; the link keeps its
+referral parameter. Select **RunAPI** in **Add provider** or run `ocx provider add runapi` and
+enter a RunAPI API key. The preset uses the base URL `https://runapi.host/v1` with OpenAI Chat
+Completions, and live `/v1/models` discovery lists the models your key can use; the preset pins
+no model list and no default model. RunAPI is a unified gateway to 200+ models from OpenAI,
+Anthropic, Google, xAI, DeepSeek, Alibaba, Moonshot and others, billed pay-as-you-go. It supports
+OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, varying by model. A provider
+saved with the earlier `https://runapi.co/v1` base URL keeps that endpoint; change its base URL
+to `https://runapi.host/v1` to follow the preset.
+
 ## 4. Local providers
 
 Point opencodex at a local OpenAI-compatible server — usually with a blank key:
@@ -911,6 +934,8 @@ Providers with a live probe: OpenAI/Codex, Anthropic, xAI, Cursor, Kimi,
 Google Antigravity, OpenCode Go, OpenRouter, DeepSeek, ClinePass, Z.AI, MiniMax,
 Moonshot, Venice, Synthetic, DeepInfra, Neuralwatt, Command Code, and any a6api-backed
 or Abliteration custom provider.
+
+**Venice balances.** Any provider alias using the canonical `https://api.venice.ai/api/v1` endpoint can show separate DIEM and USD balance windows. The DIEM window also shows epoch usage when available. The probe reads `/billing/balance` first and falls back to `/api_keys/rate_limits` if billing fails or does not return a usable balance.
 
 **Anthropic monthly usage.** Usage-based seats such as Enterprise can show a monthly
 extra-usage bar when Anthropic reports enabled extra usage and no plan windows. The reading

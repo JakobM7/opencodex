@@ -1,7 +1,6 @@
 import { parseResetCooldownMs } from "../codex/routing";
 import { CYBER_POLICY_FALLBACK_MESSAGE, TERMINAL_REFUSAL_FALLBACK_MESSAGE, classifyError, isCyberPolicyCode, isCyberPolicyMessage, isRateLimitOrQuotaFailureMessage, isSubscriptionGateMessage, isTerminalRefusalCode, safetyRefusalCodeFromMessage } from "../lib/errors";
 import { isHardPolicyOrOriginRefusal } from "../lib/hard-refusal";
-import { parseHttpDate } from "../lib/http-date";
 import { isNonReplayableUpstreamCode } from "../lib/upstream-retry";
 import { isAnthropicBillingFailure, isAnthropicExtraUsageFailure } from "../providers/anthropic-billing-refusal";
 import { hasConflictingReasoningEffortCode } from "../providers/reasoning-metadata";
@@ -11,11 +10,13 @@ import { M365_RESPONSE_LIMIT_MESSAGES } from "../adapters/m365-copilot/response-
 import type { OcxComboTarget } from "../types";
 import { targetKey } from "./types";
 import { PersistedCooldownMap } from "./cooldown-store";
+import { MAX_COOLDOWN_MS, MAX_SERVER_DELAY_MS, parseRetryAfterMs } from "./retry-after-delay";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
 
 // The verdict lives in a dependency-free leaf so the presentation classifier can share it.
 export { isDefiniteContextOverflow };
+export { parseRetryAfterMs };
 import {
   captureConfigGeneration,
   sweepExpiredOnWrite,
@@ -26,11 +27,12 @@ interface TargetCooldown {
   cooldownUntil: number;
   revision: number;
   status?: number;
+  quotaExhausted?: true;
+  /** Process-local credential binding. Cooldown files carry the advisory marker only. */
+  quotaBinding?: string;
 }
 
 const DEFAULT_COOLDOWN_MS = 60_000;
-const MAX_COOLDOWN_MS = 10 * 60_000;
-const MAX_SERVER_DELAY_MS = 24 * 60 * 60_000;
 /** Short cooldown for request-rate 429s (for example provider code 1302) that omit Retry-After. */
 export const COMBO_REQUEST_RATE_COOLDOWN_MS = 5_000;
 
@@ -60,35 +62,6 @@ function cooldownMapKey(
   target: Pick<OcxComboTarget, "provider" | "model">,
 ): string {
   return `${comboId}\0${targetKey(target)}`;
-}
-
-/** Parse a Retry-After delay, optionally retaining an upstream delay up to one day. */
-export function parseRetryAfterMs(
-  value: string | null | undefined,
-  now = Date.now(),
-  options?: { preserveImmediate?: boolean; preserveServerDelay?: boolean },
-): number | undefined {
-  const text = value?.trim();
-  if (!text) return undefined;
-  // Keep legacy bounded parsing for other callers. Combo cooldowns preserve
-  // multi-hour upstream delays, but never quarantine a target beyond one day.
-  const maximum = options?.preserveServerDelay === true
-    ? MAX_SERVER_DELAY_MS
-    : MAX_COOLDOWN_MS;
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const seconds = Number(text);
-    if (
-      Number.isFinite(seconds)
-      && (seconds > 0 || (options?.preserveImmediate && seconds === 0))
-    ) {
-      return Math.min(Math.max(Math.ceil(seconds * 1000), 1), maximum);
-    }
-  }
-  const timestamp = parseHttpDate(text, now, { legacy: true });
-  if (timestamp === undefined) return undefined;
-  const delay = timestamp - now;
-  if (delay > 0) return Math.min(delay, maximum);
-  return options?.preserveImmediate ? 1 : undefined;
 }
 
 export function isComboTargetInCooldown(
@@ -130,6 +103,20 @@ export function comboTargetCooldownStatus(
 ): number | undefined {
   return isComboTargetInCooldown(comboId, target, now)
     ? targetCooldowns.get(cooldownMapKey(comboId, target))?.status : undefined;
+}
+
+export function strictComboTargetCooldown(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  activeBinding: string | undefined,
+  now: number,
+): "quota exhausted" | "cooldown" | undefined {
+  if (!isComboTargetInCooldown(comboId, target, now)) return undefined;
+  const entry = targetCooldowns.get(cooldownMapKey(comboId, target))!;
+  if (!entry.quotaExhausted) return "cooldown";
+  if (activeBinding && entry.quotaBinding === activeBinding) return "quota exhausted";
+  // A replaced key or a cooldown loaded from disk has to be checked afresh.
+  return undefined;
 }
 
 /** Identity of the current live write, independent of its possibly repeated expiry. */
@@ -223,6 +210,7 @@ export function coolComboTarget(
     status?: number;
     code?: string | null;
     message?: string;
+    quotaBinding?: string;
   },
 ): boolean {
   const now = options?.now ?? Date.now();
@@ -255,6 +243,7 @@ export function coolComboTarget(
     // Local fallbacks are capped at ten minutes; explicit server delays at one day.
     cooldownUntil: now + (serverDelayMs ?? Math.min(Math.max(cooldownMs, 1), MAX_COOLDOWN_MS)),
     status: options?.status,
+    ...(options?.quotaBinding ? { quotaExhausted: true, quotaBinding: options.quotaBinding } : {}),
   });
   sweepExpiredOnWrite(now);
   return true;
@@ -286,6 +275,7 @@ export interface CommittedTerminalServingAttempt {
 
 export interface CommittedTerminalCooldownFacts {
   comboId?: string;
+  quotaOnlyFallback?: boolean;
   terminalStatus?: string;
   terminalReason?: CommittedIncompleteReason;
   servingAttempt?: CommittedTerminalServingAttempt;
@@ -304,7 +294,7 @@ export interface CommittedTerminalCooldownFacts {
  * effort and context configuration stay untouched.
  */
 export function coolComboTargetForCommittedTerminal(facts: CommittedTerminalCooldownFacts): void {
-  if (!facts.comboId || facts.terminalStatus !== "incomplete") return;
+  if (!facts.comboId || facts.quotaOnlyFallback || facts.terminalStatus !== "incomplete") return;
   const cooldownMs = facts.terminalReason === undefined
     ? undefined
     : COMMITTED_TERMINAL_COOLDOWN_MS[facts.terminalReason];
@@ -799,6 +789,26 @@ function isProviderScopedQuotaCap(
 function hasAccountExhaustionCode(code?: string | null): boolean {
   const normalized = normalizedFailureCode(code);
   return ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota";
+}
+
+const BILLING_EXHAUSTION_CODES = new Set([
+  "credit_balance_exhausted", "credit_balance_too_low", "insufficient_balance", "billing_hard_limit_reached",
+  "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_usage_limit_exceeded",
+]);
+
+/** Use structured budget evidence or a recognized quota refusal, never a bare 429. */
+export function isConfirmedComboExhaustion(status: number, message: string, code?: string, type?: string): boolean {
+  if (isAnthropicBillingFailure(status, message, code ?? type) || isAnthropicExtraUsageFailure(status, message, code ?? type)) return true;
+  const identity = code ?? type;
+  const normalized = normalizedFailureCode(identity);
+  // A structured exhaustion code is authoritative on a request, quota or upstream failure status.
+  const structuredStatus = status === 400 || status === 402 || status === 422 || status === 429 || (status >= 500 && status < 600);
+  if (structuredStatus && (hasAccountExhaustionCode(identity) || BILLING_EXHAUSTION_CODES.has(normalized))) return true;
+  if (status !== 402 && status !== 429 && status !== 502) return false;
+  if (normalized === "rate_limit_exceeded" || normalized === "too_many_requests"
+    || isTransientRequestRateLimit({ status, code: identity, message })
+    || /rate limit|per minute|per second/i.test(message)) return false;
+  return status === 429 && ACCOUNT_EXHAUSTION_TEXT.test(message);
 }
 
 /**
@@ -1535,6 +1545,8 @@ export function comboFailureCooldownScope(
     malformedResponseFormat?: boolean;
     openRouterOpaque400?: boolean;
     unofferedToolCallRefusal?: boolean;
+    /** The caller proved this is the undeclared-tool guard's own refusal (#9163). */
+    undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
   },
@@ -1563,6 +1575,9 @@ export function comboFailureCooldownScope(
     || (options?.unofferedToolCallRefusal !== undefined
       ? options.unofferedToolCallRefusal
       : isUnofferedToolCallRefusal(status, message, rawCode))
+    // The guard-refused child's model invented the call (#9163): the request fit, the target is
+    // healthy, and only a caller with provenance states this verdict, so it must not cool one.
+    || options?.undeclaredToolCallRefusal === true
   ) return "none";
   if (isProviderScopedQuotaCap(status, message, rawCode)) return "provider";
   // A rejected or unpaid credential is provider-wide evidence: every target that routes
@@ -1762,10 +1777,18 @@ export function comboFailureDecision(
     malformedResponseFormat?: boolean;
     openRouterOpaque400?: boolean;
     unofferedToolCallRefusal?: boolean;
+    /**
+     * The caller proved this failure is the undeclared-tool guard's own refusal (#9163): the child
+     * answered with a call to a tool the request never declared, so the guard suppressed the item
+     * and synthesized the terminal. Target-local model behaviour on a healthy target, exactly as
+     * `unofferedToolCallRefusal` is for the upstream-400 verdict shape.
+     */
+    undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
     /** Whole-body 413 intake verdict ({@link isProviderIntakeRefusalBody}); false vetoes the hop. */
     providerIntakeRefusal?: boolean;
+    confirmedQuotaExhaustion?: boolean;
   },
 ): ComboFailureDecision {
   const rootRawCode = typeof options?.rootCode === "number" ? String(options.rootCode) : options?.rootCode;
@@ -1793,10 +1816,13 @@ function decideComboFailure(
     malformedResponseFormat?: boolean;
     openRouterOpaque400?: boolean;
     unofferedToolCallRefusal?: boolean;
+    /** The caller proved this is the undeclared-tool guard's own refusal (#9163). */
+    undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
     /** Whole-body 413 intake verdict ({@link isProviderIntakeRefusalBody}); false vetoes the hop. */
     providerIntakeRefusal?: boolean;
+    confirmedQuotaExhaustion?: boolean;
   },
 ): ComboFailureDecision {
   if (status === 499) return "stop";
@@ -1914,6 +1940,13 @@ function decideComboFailure(
   if (options?.unofferedToolCallRefusal !== undefined
     ? options.unofferedToolCallRefusal
     : isUnofferedToolCallRefusal(status, message, rawCode)) return "hop";
+  // The undeclared-tool guard refused this child after its model answered with a call to a tool
+  // the request never declared (#9163). Same family as the unoffered-tool verdict above, but the
+  // refusal is proxy-synthesized at the client boundary, so it never carries the upstream 400
+  // shape and only a caller with provenance (the guard's own structured code) reaches this arm:
+  // the bare words stay terminal for every quoted or reflected occurrence. Deterministic on this
+  // target, target-local in the combo: another model may know the tool or not hallucinate the name.
+  if (options?.undeclaredToolCallRefusal === true) return "hop";
   if (isAnthropicBillingFailure(status, message, rawCode)) return "hop";
   if (isAnthropicExtraUsageFailure(status, message, rawCode)) return "hop";
   // Kiro's body validator rejects the request for the identity it was routed under. The account
@@ -1924,8 +1957,8 @@ function decideComboFailure(
   if (options?.failedAdapter === "kiro" && isKiroAccountProfileRefusal(status, message)) return "hop";
   // A structured account-window exhaustion code is provider-state evidence even inside a
   // 400 / invalid_request_error envelope, so it must precede that stop. Exhaustion prose alone
-  // never reaches this arm: a validation error can quote quota wording back (#7625).
-  if (hasAccountExhaustionCode(rawCode)) return "hop";
+  // never reaches this arm (#7625). A quota-only Combo's confirmed billing exhaustion joins it here.
+  if (hasAccountExhaustionCode(rawCode) || options?.confirmedQuotaExhaustion) return "hop";
   // OpenRouter can wrap an opaque provider failure as a numeric 400 with `metadata.raw: "ERROR"`
   // and no type. Let a heterogeneous combo try another target in this case, while keeping
   // malformed response_format diagnostics terminal and preserving any structured code.

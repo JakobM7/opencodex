@@ -563,6 +563,7 @@ describe("headless GUI parity CLI", () => {
       // for. Listed here so the parity sweep stays exhaustive rather than silently
       // skipping the endpoint.
       ["/api/github/star", "(none — GUI-only)"],
+      ["/api/antigravity-acp/accounts", "ocx account agy"],
       ["/api/oauth/accounts/probe", "ocx account probe"],
       ["/api/oauth", "ocx account"],
       // The unified pool-settings route (#695 wp5c). One path answers for every pool
@@ -646,6 +647,8 @@ describe("headless GUI parity CLI", () => {
       ["/api/routing-profiles", "ocx route policy"],
       ["/api/fallback", "ocx fallback"],
       ["/api/routing-analytics", "(none — GUI analytics surface; history via ocx observe/logs)"],
+      // Catch-up 010: the read-only Connections view; its CLI verb is a deferred-verb owned by 020.
+      ["/api/connections", "(none — read-only Connections view; CLI verb deferred in clients/connections.md)"],
       // Remote Workspace is one product family in both surfaces. The current CLI owns
       // executor pairing, presence, and local status; Hub/device/session inspection is
       // intentionally dashboard-only until the deferred Hub-status verbs documented in

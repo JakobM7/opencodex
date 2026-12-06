@@ -9,7 +9,7 @@ stay on that page.
 
 For subscription account rotation, see [`reset-near-weighted`](/reference/configuration/providers/#reset-near-weighted) for the Codex and Anthropic OAuth pools. API-key pools use their own [key selection settings](/reference/configuration/providers/).
 
-opencodex ships 112 built-in presets: 90 key-based, 18 OAuth, three local, and one default
+opencodex ships 114 built-in presets: 92 key-based, 18 OAuth, three local, and one default
 ChatGPT-forward preset. The dashboard's **Add provider** picker opens a key provider's dashboard,
 validates the key where the provider can check one, and stores it. Notable entries:
 
@@ -102,6 +102,7 @@ region-pinned EU routes, is at [opper.ai/models](https://opper.ai/models). Opper
 | TokenLab | `https://api.tokenlab.sh/v1` |
 | Modelflare | `https://modelflare.dev/v1` |
 | AI Stupid Level | `https://aistupidlevel.info/v1` |
+| AI/ML API | `https://api.aimlapi.com/v1` |
 | cheapaimodel | `https://api.cheapaimodel.ai/v1` |
 | AbliteratedLLM | `https://api.abliteratedllm.dev/v1` |
 | OpenGateway | `https://apis.opengateway.ai/v1` |
@@ -121,6 +122,13 @@ subscriptions and pay-as-you-go by GPU energy, so the estimate is not the amount
 presets. Both regions offer both subscription tiers. The presets keep static chat-model
 lists because upstream discovery also includes non-chat models. Existing selections and
 explicit International endpoint overrides are preserved.
+
+The Beijing preset also lists `qwen4-max`, Alibaba's newest flagship, which the Personal
+Edition model list includes
+([quick start](https://help.aliyun.com/en/model-studio/token-plan-personal-quick-start), checked
+2026-11-26). It accepts text and image input, has a 1,000,000-token context and a 131,072-token
+output ceiling, and takes `low`, `high` or `xhigh` reasoning (default `high`). The
+International preset does not list it because the Team Edition overview does not.
 
 Both presets include `deepseek-v4.1-flash-1017` with text/image input, text output,
 1,000,000 context and `low`/`high`/`max` reasoning (default `high`). Its 393,216 output
@@ -230,6 +238,16 @@ response header names the model that answered. Routing modes declare a 262,144-t
 output tokens, which hold for any model the router picks. The router accepts text only, so for a
 routing mode or pinned model at the preset destination the proxy hands images to the vision sidecar instead of sending them. Its Anthropic
 Messages endpoint is a passthrough to Anthropic without routing, so the preset does not use it.
+
+**AI/ML API**, operated by Boiler Labs FZ-LLC under its [Terms of Service](https://aimlapi.com/terms-and-conditions),
+is an OpenAI-compatible gateway at `https://api.aimlapi.com/v1`. Create an [API key](https://aimlapi.com/app/keys),
+then select **AI/ML API** in `ocx init` or the dashboard's **Add provider** picker, or run
+`ocx provider add aimlapi`. Provide the key directly or as `${AIMLAPI_API_KEY}`.
+The preset uses Chat Completions and preserves vendor-prefixed model IDs, such as
+`openai/gpt-5.6-terra` (the default). Live discovery filters the public `GET /v1/models` catalog
+to Chat Completions entries. The public catalog cannot validate API keys.
+Requests to the preset destination carry the `X-AIMLAPI-Source` attribution header. It is removed
+when the preset is configured with another origin.
 
 **cheapaimodel** is a pay-per-token API gateway for open-weight models (DeepSeek, GLM, Kimi) and
 Grok, operated by LINKOVA PTE. LTD. Create an [API key](https://console.cheapaimodel.ai/keys) on a
@@ -381,6 +399,11 @@ are sent directly to DeepSeek by default instead of through the vision sidecar. 
 `noVisionModels` or text-only declarations remain authoritative. First-party `deepseek-chat`,
 `deepseek-reasoner`, and `deepseek-v4-flash` remain sidecar-backed by default. Zen routes are
 unchanged and were not probed in this update.
+The DeepSeek preset lists `deepseek-flash` (the default), `deepseek-v4-flash`, `deepseek-v4-pro`
+and `deepseek-v4-flash-vision-exp`. DeepSeek discontinued `deepseek-chat` and `deepseek-reasoner`
+on July 24, 2026, and its [API reference](https://api-docs.deepseek.com/api/create-chat-completion)
+accepts only `deepseek-flash` and `deepseek-v4-pro` (checked 2026-11-26), so new installs no
+longer list them. A saved model list keeps whatever it already holds.
 
 > **Three Volcengine billing routes:** `volcengine` is the pay-as-you-go Ark API,
 > `volcengine-coding-plan` consumes Coding Plan quota, and `volcengine-agent-plan` consumes Agent
@@ -733,7 +756,7 @@ OpenCodex provides official adapter support for Tencent Cloud's CodeBuddy Code C
 - **Region Isolation:** `codebuddy` and `codebuddy-cn` use separate canonical endpoints (`https://www.codebuddy.ai` and `https://www.codebuddy.cn`) and isolated child environments (`CODEBUDDY_INTERNET_ENVIRONMENT=public` vs `internal`). Credentials are strictly region-scoped and never exchanged across environments. Overriding the canonical base URL fails closed.
 - **Model Discovery:** the proxy requests the CodeBuddy product configuration (`GET {baseUrl}/v3/config`) with the configured key as the `X-API-Key` header, and the roster in that answer is the authoritative roster of discovered models: it is the key's own account configuration, so it is proven to belong to the key — a different or wrong key answers the anonymous envelope with no roster instead of another account's models. The authenticated roster is the same list the CLI prints for `--model` (the "Currently supported" line of a signed-in CLI), can differ from the static manifest bundled with the CLI, and the vendor default selectors (`default` for CN, `default-model` for Global) never appear in it but remain callable: the catalog retains them during live discovery and on every fallback path. On start/sync the proxy binds the cached roster to an irreversible fingerprint of the configured key, so a key switch never observes a roster cached for the previous key, and degrades to the stale provider/key-fingerprint-scoped cache, then to the static seed in `src/providers/codebuddy-models.ts`, when the key does not authenticate or the request fails. Discovery failure logs contain only a category and HTTP status, without the gateway's message or a raw transport exception.
   The credentialed discovery request does not follow redirects; a 3xx response degrades the roster without forwarding the key to another origin.
-- **Tool Ownership and the Tool Bridge:** The CLI is always spawned with `--tools ""` and `--strict-mcp-config`, so it has no built-in or user-configured tools of its own. When a request carries a Codex tool catalog, the provider arms a capture-only MCP bridge: the validated catalog and MCP config are written to a private temp dir, the CLI is launched with `--mcp-config` and an exact `--allowedTools` list, and the `system/init` frame must report exactly that bridge server as connected or the turn fails closed. The bridge advertises the Codex tools and captures proposed calls but never executes anything: a completed tool-call batch is returned as `function_call` items (names mapped back to the request's wire names, at most 16 calls per assistant message), the process tree is terminated at `message_stop`, and the external Codex client alone performs approval, sandboxing, and execution. Parallel tool-use blocks are buffered and returned as complete calls even when their fragments interleave or CodeBuddy reuses a content-block index. A block left open at turn end, a same-index replacement before complete JSON arguments, or an argument fragment that cannot be attributed to an open block fails the turn instead of forwarding a partial or empty call. Tool results come back as the next request's input, and the conversation continues. Requests without tools keep the plain text-and-reasoning shape. If the CLI writes an unquoted DSML `calls` control line followed by a `functions.*` invoke control line into text or reasoning, OpenCodex refuses the turn instead of forwarding the scaffold or interpreting it as an executable call. DSML discussed or quoted in prose, inline code, fenced code, or source examples remains ordinary answer text.
+- **Tool Ownership and the Tool Bridge:** The CLI is always spawned with `--tools ""` and `--strict-mcp-config`, so it has no built-in or user-configured tools of its own. When a request carries a Codex tool catalog, the provider arms a capture-only MCP bridge: the validated catalog and MCP config are written to a private temp dir, the CLI is launched with `--mcp-config` and an exact `--allowedTools` list, and the `system/init` frame must report exactly that bridge server as connected or the turn fails closed. The bridge advertises the Codex tools and captures proposed calls but never executes anything: a completed tool-call batch is returned as `function_call` items (names mapped back to the request's wire names, at most 16 calls per assistant message), the process tree is terminated at `message_stop`, and the external Codex client alone performs approval, sandboxing, and execution. Parallel tool-use blocks are buffered and returned as complete calls even when their fragments interleave or CodeBuddy reuses a content-block index. A block left open at turn end, a same-index replacement before complete JSON arguments, or an argument fragment that cannot be attributed to an open block fails the turn instead of forwarding a partial or empty call. Tool results come back as the next request's input, and the conversation continues. Requests without tools keep the plain text-and-reasoning shape. If the CLI writes an unquoted `calls` control line followed by a named invoke control line into text or reasoning, in either DSML (`<｜｜DSML｜｜ calls>` / `<｜｜DSML｜｜ invoke name="…">`) or DeepSeek's native markup (`<｜tool▁calls｜>` / `<｜tool▁invoke name="…">`), OpenCodex refuses the turn instead of forwarding the scaffold or interpreting it as an executable call. Printed markup never reaches the tool bridge. Only markers that start at column zero outside a fenced code block match, so an example of either grammar stays ordinary answer text when it is written inline, quoted, indented, or placed in a fenced code block (the fence itself may be indented up to three spaces). An unindented, unfenced example of the two lines is refused even when prose introduces it.
 - **Tool Choice Enforcement:** When a request specifies `tool_choice: "required"` or selects a specific named tool, the bridge expects a tool call from the model. If the CLI completes the turn with plain text instead of capturing a tool call, OpenCodex fails closed with a 502 `tool_call_required` error rather than returning an invalid text completion.
 - **Governance Status:** Whether routing this vendor automation surface behind a proxy for a third-party agent satisfies CodeBuddy's acceptable-use terms is an open question flagged for maintainer security review (see the governance note in the provider registry entry). Treat this provider as pending that review, and keep the tool bridge's ownership boundary in mind: the nested CLI advertises tools but never executes them, and approval, sandboxing, and execution remain with the external Codex client.
 - **Entitlements and Billing:** The provider uses the same vendor-documented CodeBuddy account/CLI authentication surface. Availability and billing of free, promotional, trial, or subscription credits remain determined by the user's CodeBuddy account entitlement.
@@ -890,13 +913,36 @@ once per turn and talks to it over the Agent Client Protocol on stdin and stdout
 }
 ```
 
+In an interactive Codex chat, Gemini can request tools advertised by that chat, including project tools and connected apps. Codex executes the call with its usual approvals and returns the result in the same chat. Inline attachments and images returned by tools such as `view_image` require image input in both the selected Codex model entry and the ACP session.
+
+Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep and 10,000 JSON values. A call that exceeds a limit ends the current turn with `agy_acp_protocol`.
+
 - **Prerequisites:** Antigravity CLI 1.5.3 or newer on `PATH` (or `OPENCODEX_AGY_BIN` set to its absolute path),
   signed in once on the proxy host with `agy acp --login` or an interactive `agy` session. A sign-in failure returns
   HTTP 401 with code `agy_login_required` before the response starts. If the response is already streaming,
   it carries `agy_login_required` in the event stream.
 - **No credential stored:** the CLI owns its Google sign-in. OpenCodex never reads, stores or forwards it, and the row
-  refuses an API key, a key pool, account failover or an OAuth setting. There is one account, the CLI's, and no rotation.
+  refuses an API key, a key pool, account failover or an OAuth setting. New turns use the host CLI login unless you manually select a named login.
   Selecting this preset in `ocx init` skips the API key prompt. Running `ocx login antigravity-acp` prints the host sign-in command.
+- **Refresh models:** In the provider settings, enable **Discover models from provider** and click
+  **Discover now**, or run `ocx provider edit antigravity-acp --live-models on` followed by
+  `ocx models discover antigravity-acp`. OpenCodex opens a sandboxed ACP session using the selected
+  login and selects each advertised Gemini or Claude model to read its thinking levels, without sending a prompt.
+  The refresh saves those choices and the CLI's selected level for each visible model in the Codex catalog.
+  Models without a thinking-level selector have no effort choices and run with CLI-managed thinking even if Codex sends a global effort. An unsuccessful discovery falls back to the last successful list for
+  that login or the configured seed. The model selection and new-model visibility settings still apply.
+- **Manual account selection (macOS and Linux, agy 1.5.18+):** On the machine that runs the proxy, use
+  `ocx account agy add personal` and `ocx account agy add work`. Complete Google's terminal sign-in
+  for each label. In the local dashboard, open **Providers → Antigravity ACP → Accounts** to select a login.
+  On macOS, enter a label and choose **Add account** to start Google sign-in in Terminal. Return to the list and select the new account.
+  Choose **Delete** beside a named account and confirm to remove its local login and CLI data, or run
+  `ocx account agy remove work`. Removing the selected account restores the default CLI account for new requests.
+  List them with `ocx account agy list` and select one with `ocx account agy use work`.
+  Selection applies to subsequent ACP turns, including turns in an existing chat. An in-flight turn
+  keeps its original login. Use `ocx account agy use default` to return to the host CLI sign-in.
+  Each named login has a private, separate agy settings and file-token directory under
+  `~/.gemini/opencodex-acp-profiles/`. OpenCodex stores only the selected label in its own home.
+  Switching is local and manual. Quota and request failures never change the selection.
 - **Interactive use only:** Google's staff answers on the developer forum permit a personal app to launch the official
   `agy acp` binary for the user's own account when use is interactive and user-directed, not an unattended worker pool
   or automated agent loop, and point programmatic workloads to a Gemini API key or Vertex AI ([forum answer](https://discuss.ai.google.dev/t/tos-clarification-is-t3-code-official-antigravity-acp-agent-permitted-under-the-antigravity-terms-of-service/192027/2),
@@ -914,9 +960,10 @@ once per turn and talks to it over the Agent Client Protocol on stdin and stdout
   An undeclared loopback relay or SSH port forward can appear local when it passes no recognized forwarding headers.
   Declare the reverse proxy for the public listener or keep this port out of the relay. Keep the other local listeners
   out of relays, since the declared-proxy setting applies only to the public listener.
-- **Gemini models only:** the static roster is `gemini-3.8-flash`, `gemini-4-argon` and `gemini-3.7-flash`. At each
-  turn the model must also be a Gemini model the CLI offers, confirmed before the prompt is sent; anything else is
-  refused. Codex reasoning effort selects the CLI's thinking level (`xhigh` selects Extra). OpenCodex masks
+- **Gemini and Claude models only:** the static roster is `gemini-3.8-flash`, `gemini-4-neon`, `gemini-4-carbon`,
+  `gemini-4-argon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`,
+  `gemini-pro-orchestrator-argon`, `claude-opus-5-5` and `claude-sonnet-5-5`. At each turn the model must also be a
+  Gemini or Claude model the CLI offers, confirmed before the prompt is sent; other model families are refused. Codex reasoning effort selects the CLI's thinking level (`xhigh` selects Extra). OpenCodex masks
   recognized credentials in answer and reasoning text from the CLI.
 - **Workspace and permissions:** each turn runs in a new empty private directory outside the OpenCodex home. The CLI's
   permission engine asks before every command and before file access outside that directory, and OpenCodex refuses
@@ -928,8 +975,6 @@ once per turn and talks to it over the Agent Client Protocol on stdin and stdout
   for its leader and process group on POSIX, or for tree termination and leader closure on Windows, before
   removing the workspace. If cleanup cannot be confirmed, OpenCodex logs a warning, retains
   the workspace and fails any affected turn. Retained workspaces can accumulate after repeated failures.
-- **Text only:** ACP prompts carry text, so client function tools and images are not offered to the model, and the
-  CLI's own tool use stays inside the CLI.
 
 ## A6API credit quota
 
@@ -975,6 +1020,7 @@ The preset uses a **static roster** (`liveModels: false`) taken from the publish
 
 | Model | Context tokens | Upstream selectable effort | Default effort | Reasoning summaries |
 | --- | ---: | --- | --- | --- |
+| `glm-5.4` | 1,048,576 | `low`, `high`, `max` | `max` | Supported |
 | `glm-5.3` | 1,048,576 | `low`, `high`, `max` | `max` | Supported |
 | `glm-5.3-flash` | 1,048,576 | `low`, `high`, `max` | `max` | Supported |
 | `glm-5-turbo` | 204,800 | None (empty list) | `max` | Supported |
@@ -987,6 +1033,11 @@ sidecar and does not claim native BigModel image support.
 `glm-5.3-flash` is the exception: it declares native `text` and `image` input, because
 upstream documents it as a natively multimodal model. It therefore reads pictures
 directly instead of being routed through the describe-it-first sidecar detour.
+
+`glm-5.4` also reads images natively: upstream lists video, image, text and file input for it. The
+GLM Coding Plan offers it on every tier
+([how to switch models](https://docs.bigmodel.cn/cn/coding-plan/latest-model.md), checked 2026-11-26);
+the `zai` and `zhipu-bigmodel-coding` presets list it too, with the local `glm-5.4[1m]` alias.
 
 The default model is `glm-5.3`; Responses reasoning content is preserved on replay.
 The existing Codex export adds its compatibility
@@ -1086,6 +1137,13 @@ not exempt the target. Scheme-specific HTTP(S) proxy variables retain their sepa
 device-flow login for a short-lived Copilot API token — not a pasted API key. **GitLab Duo** remains
 a key/subscription-token gateway on its OpenAI-compatible endpoint. **Cloudflare AI
 Gateway** needs your account + gateway ids filled into the URL.
+
+Copilot's model list comes from your account's live catalog. Before the first successful fetch the
+preset offers a fallback list of current GPT models and defaults to `gpt-5.3-codex`, which GitHub
+names its long-term support model. Models GitHub has retired, such as `gpt-4o`, `gpt-4.1` and
+`gpt-5.5`, are no longer in that fallback
+([supported models](https://docs.github.com/en/copilot/reference/ai-models/supported-models),
+checked 2026-11-26).
 
 Copilot automatically uses Auto when every valid row in a nonempty account catalog explicitly
 reports that manual selection is unavailable. Missing or malformed permissions retain named routes;

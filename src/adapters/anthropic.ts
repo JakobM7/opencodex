@@ -7,6 +7,7 @@ import { createAdapterTierMetadata, type AdapterTierMetadata } from "../provider
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
 import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
+import { reportResponseServedModel } from "../lib/response-served-model";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -27,7 +28,7 @@ import { parseDataUrl } from "./image";
 import { enforceAnthropicImageLimits } from "./anthropic-image-guard";
 import { normalizeAnthropicImages } from "./anthropic-image-normalize";
 import { normalizeAnthropicOutputSchema } from "./anthropic-output-schema";
-import { normalizeAnthropicInputSchema } from "./anthropic-input-schema";
+import { createAnthropicInputSchemaNormalizer } from "./anthropic-input-schema";
 import { identifyRoutedModel } from "./identity";
 import { redactSecretString } from "../lib/redact";
 import { CLAUDE_CODE_HEADERS, claudeCodeSessionId } from "./client-fingerprint";
@@ -1014,10 +1015,11 @@ function toolsToAnthropicFormat(parsed: OcxParsedRequest, toolNames: { toWire: (
   if (!parsed.context.tools || parsed.context.tools.length === 0) return undefined;
   const tools = anthropicDeclaredTools(parsed);
   if (tools.length === 0) return undefined;
+  const normalizeInputSchema = createAnthropicInputSchemaNormalizer();
   const converted = tools.map(t => ({
     name: toolNames.toWire(namespacedToolName(t.namespace, t.name)),
     description: t.description,
-    input_schema: normalizeAnthropicInputSchema(t.parameters),
+    input_schema: normalizeInputSchema(t.parameters),
     // Anthropic is the target that DEFINES both of these, and both were dropped while the
     // OpenAI Chat adapter already forwarded strict (#5210). Only an explicit `true` is
     // emitted: the Messages inbound records an absent strict as `false`, so a false here
@@ -1456,7 +1458,9 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
 
         switch (record.event || data.type) {
               case "message_start": {
-                const message = data.message as { usage?: unknown } | undefined;
+                const message = data.message as { usage?: unknown; model?: unknown } | undefined;
+                // The upstream's own model, for the request log. The log filters echoes and unknown ids.
+                reportResponseServedModel(response, message?.model);
                 pendingUsage = mergeAnthropicUsage(pendingUsage, message?.usage);
                 // Fast mode reports the speed actually served here (`usage.speed`).
                 observeAnthropicSpeed(message?.usage, tierMetadata);
@@ -1721,6 +1725,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         }];
       }
       const json = parsed;
+      reportResponseServedModel(response, json.model);
       const responseBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
       budget.chargeRetained(responseBytes, { kind: "retained_collectors" });
       try {

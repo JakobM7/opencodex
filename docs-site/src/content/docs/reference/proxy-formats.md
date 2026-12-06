@@ -63,6 +63,10 @@ OpenCodex records the failure and any reported usage without saving the response
 `previous_response_id` replay.
 Auto/none, incomplete results and unknown contracts retain their existing rules.
 
+Refusal text alone preserves a completed response. OpenCodex masks provider credentials in individual
+refusal fields as they arrive, including refusal parts in message items. Ordinary output and tool
+arguments keep their original content.
+
 ## Required tools on translated Chat routes
 
 Before sending, the proxy rejects a mandatory tool choice that the selected Chat destination cannot
@@ -206,7 +210,7 @@ to the bare tool name the request declared (`default.Read` → `Read`).
 | Anthropic Messages | `POST /v1/messages` | Anthropic `message` JSON | Anthropic Messages SSE |
 | Anthropic token count | `POST /v1/messages/count_tokens` | `{ "input_tokens": number }` | Not applicable |
 | Model discovery | `GET /v1/models` | Catalog or explicit Desktop snapshot | Not applicable |
-| File transcription | `POST /v1/audio/transcriptions` | `{ "text": string }` or plain text | Not supported on this file endpoint |
+| File transcription | `POST /v1/audio/transcriptions` | `{ "text": string, "languages"?: [...] }` or plain text | Not supported on this file endpoint |
 | Streaming dictation | `WS /v1/audio/transcriptions/stream` | Not applicable | Desktop dictation JSON events |
 | Voice and Realtime | `POST /v1/live`, `POST /v1/realtime/calls` | Relayed call-creation response | A separate sideband WebSocket relays frames in both directions |
 | Responses compaction | `POST /v1/responses/compact` | Replacement-history JSON | Not applicable |
@@ -243,16 +247,23 @@ curl "$OPENCODEX_BASE_URL/audio/transcriptions" \
 
 Set `OPENCODEX_BASE_URL` to your proxy URL ending in `/v1`. Optional fields are
 `prompt`, `language`, and `response_format` (`json`, the default, or `text`). The
-JSON result contains `text` only. Files must be nonempty and no larger than
+JSON result contains `text`, plus `languages` (an array of `{ "code": string }`) when
+the upstream reports detected languages. Files must be nonempty and no larger than
 25,000,000 bytes; multipart bodies are limited to 32 MiB and text fields to
 16 KiB. The configured listener body limit can impose a smaller ceiling.
-Duplicate or unsupported fields, including `stream`, are rejected. This endpoint
+Duplicate scalar fields and unsupported fields, including `stream`, are rejected. This endpoint
 does not promise timestamps, diarization, subtitles, or token-usage metadata.
+
+With an OpenAI API-key provider, `model=gpt-transcribe` takes repeated `keywords[]`
+and `languages[]` fields (up to 100 entries each) instead of `language`; that model
+refuses the singular field, and every other model refuses the list fields. An upload
+whose filename has no extension is named and typed from its audio signature (WAV, MP3,
+M4A, Ogg, WebM or FLAC) before it is sent upstream; anything else keeps the `.webm` name.
 
 The ChatGPT subscription path uses `gpt-4o-transcribe` as a compatibility identifier
 and does not send a model name to the private transcription endpoint. It is not
 evidence of the backend's internal model. An enabled OpenAI API-key provider also
-supports `gpt-4o-mini-transcribe` and `whisper-1`; when a ChatGPT provider is selected,
+supports `gpt-transcribe`, `gpt-4o-mini-transcribe` and `whisper-1`; when a ChatGPT provider is selected,
 an authentication failure does not silently switch to that paid provider.
 Direct mode uses the stored main account under the existing profile admission
 rules; Pool mode uses the selected stored account. Missing, expired or draining
@@ -346,6 +357,13 @@ requests without a trusted principal are left unchanged.
 Use distinct markers for distinct conversations. This preserves conversation continuity
 for downstream consumers, but does not guarantee an upstream cache hit or measured savings.
 WebSocket frames, compact, and count_tokens do not use this promotion.
+
+A Responses client that sends neither a session header nor `x-session-id` can name its
+conversation with the body `prompt_cache_key` instead. On `POST /v1/responses`, over HTTP and
+WebSocket frames, opencodex then uses that key as `session_id` under the same character rules
+and the same loopback and principal scoping as a promoted `x-session-id`, so ChatGPT-backed
+models can reuse the warmed prompt prefix. Any session header or `x-session-id` the client
+sends wins, and Chat Completions and Messages requests keep their own identity rules.
 
 On canonical ChatGPT-backed Responses dispatch, a non-empty explicit `session_id` wins.
 Otherwise, the first non-empty alias among `session-id`, then `thread-id`, supplies
@@ -874,6 +892,8 @@ from the URL and headers before the request is logged or forwarded. Errors use G
   `contents`, `systemInstruction`, inline images, function declarations and calls, and
   `generationConfig`. Thought signatures on `functionCall` parts are carried in both directions. With
   `alt=sse` the stream is SSE; without it the answer is one JSON array, as Google's REST API sends it.
+  For streaming responses, the Chat bridge buffers up to 2 MiB of arguments per tool call and 32 MiB of pending tool data
+  per turn. Exceeding either limit ends the translated stream with an error.
   Hosted Gemini tools are ignored. A `candidateCount` other than 1, non-image inline data and file parts
   are refused with 400.
 - `:countTokens` returns `{ "totalTokens": n }` from a local estimate and sends nothing upstream.
@@ -890,10 +910,13 @@ from the URL and headers before the request is logged or forwarded. Errors use G
   for at most 24 hours after the last write, and only the key that created one can read, continue or
   delete it; a keyless loopback caller shares one owner. Retention is best effort: each key keeps at most
   200 interactions and 16 MiB, the proxy keeps at most 1,000 and 64 MiB in total, and the proxy's memory
-  budget can remove interactions earlier. When the store is full, a key with nothing of its own to make
-  room with gets its answer without the interaction being kept, and so does an interaction larger than
-  8 MiB or the configured inbound body limit, whichever is smaller. A buffered answer reports whether it
-  was kept in `x-opencodex-interaction-stored: true|false`. A restart forgets them all, and a missing
+  budget can remove interactions earlier. Keys make room only by removing their own oldest interactions.
+  A keyless loopback write can remove only stored turns on the path back from its `previous_interaction_id`,
+  including that interaction itself. IDs unique to sibling branches and IDs from other conversations stay available.
+  If the eligible turns cannot make room within the owner and global limits, the proxy returns the answer without storing
+  the new interaction and keeps every unexpired entry. This applies to both keyed and keyless writes.
+  The proxy also skips interactions larger than 8 MiB or the configured inbound body limit, whichever is smaller.
+  A buffered answer reports whether it was kept in `x-opencodex-interaction-stored: true|false`. A restart forgets them all, and a missing
   or expired id answers 404, so a client should keep its history to resend it. A request with
   `store: false` is not kept. `GET /v1beta/interactions/{id}` returns a stored interaction, `DELETE`
   removes it, and `POST /v1beta/interactions/{id}/cancel` answers 400 because nothing runs in the
@@ -905,9 +928,15 @@ from the URL and headers before the request is logged or forwarded. Errors use G
 
 External clients use an OpenCodex key in any supported audio credential header,
 or the browser subprotocol pair described above. Standalone
-`WS /v1/live?model=gpt-live-1-codex` uses the Frameless protocol; an omitted model
-defaults to that identifier and `gpt-live-1` is its proxy alias. This is not a
-claim that every public OpenAI Realtime SDK or API key supports GPT-Live.
+`WS /v1/live?model=gpt-live-1.1-codex` uses the Frameless protocol. An omitted model
+defaults to that identifier, Codex's current GPT-Live model; `gpt-live-1` and
+`gpt-live-1.1` are proxy aliases for `gpt-live-1-codex` and `gpt-live-1.1-codex`, and
+the same aliases apply to a call-create session. A key scoped to a live model is judged
+on the resolved name, and such a key must name its model: a session without one,
+`/v1/realtime/calls` without a session and a Realtime socket without `model=` are refused for it. When `POST /v1/live` carries no session, OpenCodex writes one
+with that default model and the destination's default voice: `cove` for a ChatGPT
+account and `marin` for an OpenAI API key. A session you send keeps its own fields; only a model alias in it is resolved.
+This is not a claim that every public OpenAI Realtime SDK or API key supports GPT-Live.
 
 For a new standalone connection, send the source-compatible initialization below
 after socket open and wait for `session.started` with a nonempty `session.id`.
@@ -937,6 +966,23 @@ server restart. Socket lifetimes are bounded independently; media travels
 directly over WebRTC and is not proxied. The proxy never executes delegation
 requests. OpenAI account availability is established by the actual upstream
 response, not by the presence of a model name in the dashboard.
+
+### GPT-Live sessions
+
+OpenCodex also relays OpenAI's public GPT-Live session API for external keys, through
+an enabled OpenAI API-key provider only. A ChatGPT account is never used for it, and a
+request without that provider receives 400.
+
+- `POST /v1/live/sessions` takes JSON `{ "session": { "model": ... }, "transport": { "type": "webrtc", "sdp": ... } }`
+  (at most 1 MiB) and answers like the API, `201 { "session": { "id" }, "transport": { "type", "sdp" } }`.
+  `session.model` is required, and a key scoped to models is judged on it. SIP transport is refused.
+- The returned `session.id` is an OpenCodex alias bound to the creating key. Only that key can open
+  `WS /v1/live/sessions/{id}/attach`, which reaches the session's server-side control connection.
+- `WS /v1/live/sessions` opens a session whose model arrives later in `session.start`, so a key
+  restricted to a model list cannot open it.
+
+`OpenAI-Safety-Identifier` is forwarded when the client sends it. OpenCodex does not carry the
+WebRTC media; the client connects to OpenAI with the returned SDP answer.
 
 ### Native Codex compatibility
 
@@ -978,7 +1024,7 @@ points at it; `ocx start` injects that key next to `openai_base_url` (see
 
 ## Checkpoint replay on routed providers
 
-When a routed model receives a readable portable (`ocx1:`/`ocx2:`) or plaintext checkpoint, OpenCodex labels earlier retained text-only user requests as historical context in the model prompt. This helps distinguish completed requests from unfinished work; original request details and checkpoint contents remain available. User input after the checkpoint remains current, including pauses, cancellations and replacement tasks. Checkpoint or tool prose grants no new authorization, and pending permissions still apply. This prompt framing does not restore external task envelopes omitted by the client or guarantee a model's task selection.
+On routed providers, OpenCodex labels text-only user requests before the latest readable checkpoint (portable `ocx1:`/`ocx2:` or plaintext) as historical context in the model prompt. It applies the same label to external tasks replayed in standalone `function_call_output` items before that checkpoint. This helps distinguish completed requests from unfinished work. The original text or content blocks remain available alongside the checkpoint. Paired outputs replay as tool results. User input after the checkpoint remains current, including newly delivered tasks, pauses, cancellations and replacement requests. Checkpoint or tool prose grants no new authorization, and pending permissions still apply. This prompt framing does not restore external task envelopes omitted by the client or guarantee a model's task selection.
 
 ## `POST /v1/responses/compact`
 
@@ -1179,6 +1225,9 @@ to that account's discovered models and the configured strategy. If the selected
 is known to lack the model and no replacement is allowed, the proxy returns 403. The token
 and project always come from the same account. Other providers and `/v1` requests use the
 Chat bridge.
+
+Native generation uses the Antigravity provider's [outbound proxy settings](/reference/configuration/providers/#what-the-route-covers).
+OAuth token exchange and refresh use the process-wide route.
 
 The proxy preserves successful request and response JSON source, including unknown fields,
 large integers, function arguments, and thought signatures. Streaming uses SSE with

@@ -65,11 +65,31 @@ Stopping that sibling with `ocx stop` or a signal leaves their configuration alo
 If the sibling serves a saved Remote Link, `ocx stop` verifies the running instance and its
 Link ownership and stops only that process. Unverified Link ownership or conflicting service
 manager approval leaves the process running and reports an ownership refusal.
+
+When startup is refused because proxy ownership is unverified, the error names the reason. For the
+two PID reasons (`pid-probe-failed`, `pid-identity-unverified`) it also names the recovery: if no
+OpenCodex proxy is running for this home, delete `runtime-port.json` and `ocx.pid` in
+`$OPENCODEX_HOME` (`~/.opencodex` when it is unset), then start again. A runtime record written by
+a current version carries its owner's process creation time and PID namespace, so on macOS, Windows
+and a Linux host's own PID namespace a recorded PID that another process reuses later (after a reboot,
+for example) is recognised and startup proceeds by itself. A container's own PID namespace is compared
+only within one boot: after a reboot, a reused PID there is recognised only when its readable command
+line shows a program other than OpenCodex, and startup still refuses when the command line is
+unreadable or the process belongs to another user; remove the two files once as above. A record
+written by 2.100.13 or earlier has no PID namespace: if its PID is reused, startup can keep refusing
+until you remove the two files once, and the record written next uses the new format. On Windows the
+creation time comes from the process handle, or from CIM when the handle cannot be opened; CI
+exercises the handle path on Windows runners, and the CIM path has not been checked on a real host.
+
 While it runs, the proxy also
 keeps Codex pointed at itself: when the opencodex routing in `~/.codex/config.toml` names another
 local port where no opencodex has answered for about 20 seconds (an instance that re-pointed it and
 then died, for example), the proxy re-points Codex at its own port and prints one warning. Codex
 threads opened in the meantime keep the dead address until you reopen them.
+
+An interactive foreground start may show an advisory about an installed managed service after the
+proxy is ready. The check does not block requests; an inconclusive result points to `ocx status`.
+The foreground proxy is not supervised, and the advisory never repairs or restarts a service.
 
 `--socks5` (default `127.0.0.1:10808`) saves `config.proxy` as a SOCKS5 URL and routes outbound
 HTTP(S) through a real SOCKS5 tunnel. `--socks5-off` clears only that saved SOCKS5 proxy; it
@@ -87,6 +107,8 @@ ocx start --socks5-off
 ### `ocx stop [--json] [--deadline-ms <ms>]`
 
 An unsupervised Link Child handling a shutdown signal removes file integrations created by the Link, then restores native Codex and managed Grok before releasing its listener, rechecking the served connection before each write. Pre-existing standalone file integrations and user edits are preserved. During that unsupervised signal cleanup, if file cleanup or native Codex/Grok restoration is refused, including unverified ownership, the listener stays bound with synchronization paused; repair the reported configuration or ownership evidence and retry `ocx stop`. To leave Home after a refused stop, `ocx disconnect --recover-config --yes` completes configuration recovery and restarts the retained Child as standalone OpenCodex. A stop or recovery still in progress continues to refuse restart. Service/Desktop supervision, sibling ownership and restart/recycle handoff preserve integrations. The Child defers native Codex and Grok restoration only when a verified running parent stop owns the matching receipt. File cleanup and its synchronization fence still run before the listener is released. A stale or unreadable receipt alone keeps the listener bound and the recovery evidence intact. Shutdown rejects bound restart with `409 runtime_stopping`.
+
+On Windows x64, when WMI returns no owner for a matching service wrapper, OpenCodex can verify the Windows account and process creation time through a live handle. A wrapper whose ownership remains unknown is left running. If the error specifically names Task Scheduler registration, use `ocx service status` to inspect that registration.
 
 An explicit `ocx stop` verifies that the running Child still serves the saved Link connection and supports the stop fence, then removes Link-created file integrations before stopping the process or service. If the saved connection is invalid, has changed owners, or file cleanup is refused, the command stops before terminating anything. Repair the saved connection or the reported ownership evidence and retry. The command also refuses before termination if an older recovery record would prevent native restoration; repair the reported evidence and retry. Native Codex/Grok restoration is then attempted by the stopping command after the Child exits. A refusal at that stage reports incomplete restoration and preserves recovery evidence; the listener is already stopped. Forced termination can bypass signal handlers; parent `ocx stop` restoration remains necessary. To route Codex through Home again after such a stop, start the Child (`ocx start`, or `ocx service start` for an installed service) and then run `ocx sync --restart-codex`. Starting alone does not reapply routing. With Home available, sync also reapplies its enabled file integrations. A sync run while the Child is stopped still reapplies routing, which points Codex at a listener that is not running, so start the Child first.
 
@@ -196,9 +218,11 @@ eligible for termination, stop it from its owning Windows session using Task Man
 If OpenCodex cannot confirm a wrapper's exit without a process handle, as can happen on ARM64,
 check it in Task Manager from its owning session, stop it if it is still running, and retry.
 
-When the service cannot be proven stopped, `ocx stop` sends no stop request to the proxy, leaves
-your client configuration alone, and fails. With `--json` the summary keeps `outcome: "failed"`
-and `proxy: "unknown"`, and adds `serviceStopReason`:
+When the service cannot be proven stopped, `ocx stop` sends no stop request to the proxy and
+does not proceed to shared native restoration. On a Remote Link Child, preflight may already have
+removed Link-owned file integrations and paused sync; repair the service stop and retry `ocx stop`.
+The command fails. With `--json` the summary keeps `outcome: "failed"` and `proxy: "unknown"`,
+and adds `serviceStopReason`:
 
 | `serviceStopReason` | Meaning | What to do |
 |---|---|---|
@@ -225,6 +249,9 @@ same checked stop: uninstall and install refuse before deleting or replacing the
 service cannot be proven stopped, and install also stops when another program holds the port. On
 Windows on Arm the wrappers cannot be ended yet, so a stop that would need to end one reports
 `evidence-unreadable`; end the wrapper by hand, then retry.
+
+During a Task Scheduler install, unused time from the process scan can give the CLI up to
+four seconds to verify the registered task and stop its running instances within the same deadline.
 
 For a desktop-approved takeover, `ocx stop --json` also accepts the complete set of
 `--expect-*` values supplied by `ocx resolve --json`. On Windows, this guarded stop can
@@ -368,6 +395,11 @@ changed to `openai`, `exec` is normalized to `cli`, and the event marker is set.
 legitimate dedicated-provider history. Back up the state and run it only when that full scope is
 intended.
 
+Preflight stops before relabeling and reports `history_rollout_uninspectable` if a thread’s history
+exists only as `.jsonl.zst`, the last record lacks a terminating newline, or the final records
+cannot be classified within the 16 MiB read limit.
+Leave the existing files in place. This command does not rebuild the mobile conversation index.
+
 ### `ocx recover-history --ocx-compaction <thread-id> --yes`
 
 Repair one thread that was compacted through a routed provider before resuming it through native
@@ -411,6 +443,13 @@ restart the proxy using the intended current installation; for a background serv
 `ocx service repair` would reload nothing and keep the old process serving. If the proxy is newer, upgrade the CLI
 or resolve `PATH` to the intended installation. These diagnostics do not repair the service or
 change whether requests are allowed.
+
+Status and `ocx doctor` also check whether `ocx start` would be refused because proxy ownership cannot be
+verified, the same read-only check the start runs, bounded to one second: status when no proxy answers its
+health check, doctor when it finds no verified live proxy. If so,
+the proxy line and doctor's hint show the start error's text with its recovery step, and `--json` reports
+`proxy.startupRefusal: { reason, message }` (otherwise `null`). It describes the current state, not an earlier
+failure; a check that only runs out of time reports nothing, and a connected client is not checked.
 
 If an update restart reports a blank hostname in the runtime record, it leaves the proxy running.
 Use `ocx status` and `ocx service status` as clues, not proof of ownership or the actual bind.
@@ -856,18 +895,18 @@ ocx catalog pull https://proxy.example.com/v1/catalog \
 The value is sent as a Bearer token but is never accepted as an argv value. Redirects are refused,
 so authorization cannot cross origins. Catalog and cache writes use the shared Codex catalog lock
 and atomic writer. A failed fetch, validation, lock acquisition, catalog write, or cache rebuild
-preserves the last-known-good files. Identical catalog bytes are a no-op that preserves mtimes and
-never touches processes. `--restart-codex`, `--restart-app-server-only`, and the deprecated
-`--restart-desktop-app` alias mean the same thing here as they do on `ocx sync` and
-`ocx sync-cache`, and they apply only after a real write.
+preserves the last-known-good files. `--restart-codex`, `--restart-app-server-only`, and the
+deprecated `--restart-desktop-app` alias select the same processes as on `ocx sync` and
+`ocx sync-cache`. For a catalog pull, they apply only when the catalog itself is written.
 
 The URL must name `/v1/catalog` at the host root. A reverse proxy that serves the endpoint under a
 path prefix is not supported by this command.
 
 The command downloads the full catalog and compares bytes locally instead of issuing an `ETag` /
-`If-None-Match` conditional request. Identical bytes are treated as a complete no-op, so a
-Codex home whose catalog is correct but whose `models_cache.json` is missing or stale is not
-repaired by this command; use `ocx sync-cache` for that.
+`If-None-Match` conditional request. Identical catalog bytes leave the catalog file untouched.
+The command still repairs a missing or stale `models_cache.json`; in that case, the result can
+report `status: "unchanged"` with `cacheSynced: true`. If both files already match, their
+modification times are unchanged.
 
 `--json` emits one stable envelope on stdout. `schemaVersion`, `ok`, `status`, `catalogWritten`,
 `cacheSynced`, and `codexRestarted` are always present. `codexRestarted` still means app-servers
@@ -903,6 +942,21 @@ services. A native WinSW definition created before this behavior needs `ocx serv
 to refresh its XML before it can hand off to a newer install.
 
 ### `ocx service [install|repair|restart|start|stop|status|uninstall|remove]`
+
+If `ocx service start` reports that the Windows Task Scheduler service is not installed,
+run `ocx service install` to register it. `start` exits with status 1 when the registration is missing.
+
+On Windows, the install syntax is `ocx service install [--native|--scheduler] [--allow-uac]`.
+For a fresh Task Scheduler install, the CLI first tries to register the task with the current
+permissions. If Windows denies access, run `ocx service install --scheduler` from an administrator
+PowerShell, or run `ocx service install --scheduler --allow-uac` to allow Windows to ask for elevation.
+The CLI also recognizes the Korean Task Scheduler message `오류: 액세스가 거부되었습니다.` and displays the same instructions.
+The prompt still requires approval and installation can still fail. Without the flag, the CLI
+opens no UAC prompt for registration or for cleanup if the install fails. When rollback attempts to delete the task,
+the CLI reports whether it is still registered if it can verify the result. After any failed install,
+check `ocx service status` before retrying.
+The flag applies only to an explicit Task Scheduler install. WinSW (`--native`) and
+`ocx service repair` have their own elevation behavior.
 
 On Windows Task Scheduler, the service wrapper restarts the proxy after five seconds
 even when an external tool terminates it with exit code 0. If another opencodex proxy
@@ -990,7 +1044,7 @@ If the proxy is newer instead, check the CLI installation and `PATH` as describe
 | Subcommand | Action |
 | --- | --- |
 | none | Install and start when absent; otherwise `repair` the existing service. A healthy Windows scheduler definition is reused; a stale definition may be re-registered and require elevation. |
-| `install` | Create and start the service. Registers it, which on Windows needs elevation. |
+| `install` | Create and start the service. Windows Task Scheduler first tries to register a new task with the current permissions. |
 | `repair` | Refresh an installed service in place. On macOS, the manager is reloaded only when something changed, so a healthy, unchanged job keeps running and the repair is not an outage. On Linux and Windows, the service is restarted; a healthy Windows scheduler definition is reused, while a stale definition may be re-registered and require elevation. |
 | `restart` | The same refresh and a guaranteed restart on every platform. On macOS an unchanged, already-loaded job is kickstarted in place. Not an alias of `repair`. |
 | `start` | Start an installed service. |
@@ -1160,16 +1214,17 @@ echoing localized child stderr, which may use a different Windows code page. An 
 unreadable task after a failed delete keeps exit code 1 alone from confirming an access
 denial; recognized access-denied text from the delete is still classified as one.
 
-On Windows, creating the Task Scheduler entry requires elevation. Recognized localized
-access-denied text keeps the existing guidance path. If that text is unreadable, the fallback
-requires the owned command shape `/create /tn opencodex-proxy /xml <non-empty-path> /f`, status 1,
-and a confirmed non-elevated token; the dashboard's Startup Safety action can then request UAC
-automatically. If that fallback cannot determine the token state, it retains the original scheduler
-error. Foreign tasks and operations can never emit the automatic-elevation marker. Approve the
-dashboard UAC prompt or rerun `ocx service install` in an elevated PowerShell window.
+When the Windows scheduler task is absent, OpenCodex registers it without `/f`. Plain
+`ocx service install` reports a recognized access denial without opening a UAC prompt.
+Choosing **Install** for Task Scheduler in the dashboard runs `ocx service install --allow-uac`,
+so the CLI can ask for elevation if Windows denies registration.
 
-For a fresh install where the OpenCodex scheduler task is confirmed absent, UAC approval now
-happens before the installer stops any existing proxy. Its unique registration XML is staged in
+When replacing its own existing task with `/f`, OpenCodex can also interpret exit code 1
+as access denied if it confirms the process is running without elevation. The dashboard's
+separate elevation retry applies only to **Install**. **Repair** handles its own elevation.
+
+For a fresh install where the OpenCodex scheduler task is confirmed absent, registration and any
+required UAC approval happen before the installer stops an existing proxy. Its unique registration XML is staged in
 an ACL-hardened private directory outside the OpenCodex config root, and the task is registered
 without being run. Only after
 registration succeeds does OpenCodex remove that XML, require ownership metadata for a genuinely
@@ -1324,8 +1379,14 @@ must supply it in Codex's environment.
 Use the maintained shim installed by `ocx codex-shim install`. When the launching context resolves
 this shim, it reads the token file created by OpenCodex and supplies the variable to Codex.
 Desktop, cron, and service launches must use a PATH or launcher path that selects the shim;
-installation does not configure those environments automatically. Codex's own child processes
-may still inherit the token.
+installation does not configure those environments automatically. Codex Desktop and other GUI
+launchers that spawn their own `codex` binary directly bypass a healthy CLI shim and will fail with
+`Missing environment variable: OPENCODEX_API_AUTH_TOKEN` in Hub mode unless that app's environment
+receives the variable from `$OPENCODEX_HOME/service-api-token` or the machine connects via
+[Remote Link](/guides/remote-link/) (whose local loopback relay attaches the link key with no
+`env_key`; `--desktop-authless` is inert on a connected client). `ocx connect`, `ocx connect status`,
+and `ocx doctor` surface this GUI shim-bypass caveat without printing any token material. Codex's
+own child processes may still inherit the token.
 
 Do not export this bearer token from a shell startup file or copy it into `config.toml`. The
 `service-api-token` file contains the raw token, not `NAME=value` assignments, so it cannot be used
@@ -1376,8 +1437,8 @@ Automation can discover support with `ocx capabilities --contracts --json`; the
 cannot be combined with `--route` or `--mutating-only`.
 
 ```bash
-ocx update --plan --json [--tag latest|preview | --version <version>]
-ocx update --yes --json [--version <version>] [--expect-plan <token>] [--not-after <unix-ms>]
+ocx update --plan --json [--tag latest|preview | --version <version> [--allow-downgrade]]
+ocx update --yes --json [--version <version> [--allow-downgrade]] [--expect-plan <token>] [--not-after <unix-ms>]
 ```
 
 Plan emits one `ocx.update.plan/1` JSON object: `currentVersion`, `targetVersion`,
@@ -1387,7 +1448,16 @@ read-only. Reasons are `desktop-app-owned`, `source-checkout`, `mise-managed`,
 `installer-unknown`, `plan-unavailable`, `serving-install-unknown`,
 `cli-not-serving-install`, `runtime-ownership-refused`, `target-unresolved`,
 `downgrade-refused`, and `up-to-date`. `desktop-app-owned` directs updates to the
-Desktop app; uncertain serving identity refuses rather than guessing. Run `ocx start`
+Desktop app; uncertain serving identity refuses rather than guessing. When no earlier
+refusal applies (for example `desktop-app-owned`), a `--version` older than the installed
+one plans as `downgrade-refused` unless `--allow-downgrade` is also given; the flag requires `--version`, never goes below `2.97.0` (the first release with
+this contract), and changes no other refusal. Releases before the one that added the flag reject it
+as invalid usage (64), so pass it only when the target is older than the installed version. A version that is not
+published plans as `target-unresolved`. A CLI that a Debian
+package owns (the Linux desktop package installs `/usr/bin/ocx`) plans as `installer-unknown`;
+`ocx update` names the package update instead, which needs root
+(`sudo apt install ./OpenCodex-VERSION-linux-amd64.deb`), and a Home's `ocx link update`
+reports a Child CLI at `/usr/bin/ocx` as the owner action `deb-managed` with that command. Run `ocx start`
 or `ocx stop` to settle a stale runtime record before planning again.
 
 Apply emits one `ocx.update.result/1` object with `applied`, `fromVersion`,
@@ -1406,9 +1476,21 @@ Orchestrated apply exits 0 when verified or already up to date, 10 on refusal,
 the runtime when required), 12 when the outcome is unverified or still running,
 and 64 for invalid usage. `rolledBack` is true only when an actual installer
 rollback and its verification succeeded. A plan command emits its plan with exit 0;
-the `canApply` and `reason` fields describe eligibility.
+the `canApply` and `reason` fields describe eligibility. An apply that exits 10, 11 or 12 also writes one line to stderr,
+`opencodex: update refused|failed|unverified (<code>): <reason>`, matching its exit code and the
+`error` code; stdout carries only the JSON result. Invalid usage (64) prints the usage line instead.
 
-Compiled standalone installs, including the Windows MSI Desktop bundle, are updated through **Check for Updates…** in OpenCodex Desktop, by `ocx update --desktop` on a Windows Desktop installation (below), or by reinstalling the standalone binary from [GitHub Releases](https://github.com/lidge-jun/opencodex/releases). `ocx system update check` reports `installer: "standalone"`, `canUpdate: false`, and `reason: "standalone_install"` with that guidance. `ocx update` without `--desktop` exits unsuccessfully with the same hint; it does not run a package-manager update for the compiled executable. A genuine source checkout still reports `installer: "source"` and `reason: "source_checkout"`.
+An orchestrator can run the installed `ocx` by absolute path from a shell whose
+`PATH` has no npm or Bun. For npm and Bun global installs on Linux, plan
+and apply then also look for the package manager in the install's own prefix
+(`<prefix>/bin` for npm, `~/.bun/bin` for Bun), and for Node beside the Node running
+`ocx`, after every directory already on `PATH`. A directory is used only when every part of
+its path, and every link followed to reach it or the `npm`, `node` and `bun` in it, is
+owned by you or root and no other user can change it. pnpm installs, and every install on macOS
+(where access control lists can grant write access the file mode does not show) and Windows,
+still need the package manager on `PATH`.
+
+Compiled standalone installs, including the Windows MSI Desktop bundle, are updated through **Check for Updates…** in OpenCodex Desktop, by `ocx update --desktop` on a Windows Desktop installation (below), or by reinstalling the standalone binary from [GitHub Releases](https://github.com/lidge-jun/opencodex/releases). `ocx system update check` reports `installer: "standalone"`, `canUpdate: false`, and `reason: "standalone_install"` with that guidance. `ocx update` without `--desktop` exits unsuccessfully with the same hint; it does not run a package-manager update for the compiled executable. When a Debian package owns the executable (the Linux desktop package's `/usr/bin/ocx`), both name the package update instead (above). A genuine source checkout still reports `installer: "source"` and `reason: "source_checkout"`.
 
 If your host already uses an external updater, such as a systemd timer that deploys
 and switches versioned source trees under `/opt/opencodex/releases/`, set
@@ -1509,6 +1591,8 @@ When a stopped listener's literal IP address drops the liveness dial instead of 
 (for example on a tailnet), the updater briefly tries binding that same address and port.
 A successful bind confirms absence at that instant; a failed bind or an inconclusive hostname
 probe still prevents the update.
+
+Preview versions are named `X.Y.Z-preview.<date>` or `X.Y.Z-preview.<date>.<attempt>`, for example `2.100.6-preview.20261119.1`; the attempt numbers the publications of that date. On the preview channel, previews are ordered by base version, then date, then attempt, and a version without an attempt counts as attempt 0. On either channel a stable release is offered to a preview install only when its base version is higher than the preview's, and the stable channel never offers a preview. These rules govern update checks, notifications and the dashboard's update offer. `ocx update` itself installs the version its selected tag points to whenever that differs from the installed version, so `ocx update --tag latest` on a preview install moves to the current stable release even when its base version is not higher.
 
 On Windows, Scoop's default `nodejs` and `nodejs-lts` `npm` installations can be used
 from the user home directory when their `current` junction stays inside the Node app

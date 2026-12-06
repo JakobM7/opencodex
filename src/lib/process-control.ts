@@ -4,15 +4,12 @@ import { loadConfig } from "../config";
 import { readRuntimePort } from "../config/process-state";
 import { directLocalHttpFetch } from "../server/direct-local-http";
 import { configuredAdminToken } from "./admin-secrets";
+import { holderPidMayBeAlive } from "./process-holder.mjs";
 import { PROXY_STOP_EXIT_GRACE_MS } from "./shutdown-budget";
 
+/** False only when the kernel reports the PID does not exist; a refused signal (EPERM) is a live process. */
 export function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return holderPidMayBeAlive(pid);
 }
 
 export function waitForExit(pid: number, timeoutMs: number): boolean {
@@ -180,8 +177,7 @@ function refusalFallbackMessage(code: string | null): string {
         + "stopping the manager from inside it would end the process before native Codex is "
         + "restored.";
     case "service_state_unknown":
-      return "The running proxy refused to stop: the service manager state could not be read, "
-        + "so it cannot tell whether a wrapper would respawn it.";
+      return "The running proxy refused to stop: the Windows service or process state could not be verified.";
     default:
       return "The running proxy refused to stop and sent no reason.";
   }
@@ -208,8 +204,7 @@ export function refusalNextStep(code: string | null): string {
         + "again is not the missing step. Run `ocx service status` to see whether the service "
         + "is still registered.";
     case "service_state_unknown":
-      return "Run `ocx service status` to see the query error, repair the service manager "
-        + "access, then retry.";
+      return "Check the reported stop reason and run `ocx service status` to inspect service registration.";
     default:
       return "Run `ocx service status` to inspect the service state.";
   }

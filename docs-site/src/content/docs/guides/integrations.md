@@ -394,10 +394,10 @@ normalized. The exception is something JSON cannot rewrite exactly — a non-fin
 number like `1e999`, a number a rewrite would round (a very large integer, or one
 so small it collapses to zero), `-0`, the same key written twice in one object, or nesting deeper
 than 1000 levels — which locks the switch instead, so nothing is silently changed or dropped.
-**OMP, DSH and Hermes** are unaffected by sibling edits too, for a different reason: their writers
+**OMP, DSH, Hermes and Kimi Code** are unaffected by sibling edits too, for a different reason: their writers
 patch only their own managed provider ranges byte-wise, so the rest of the
 file is never rewritten. For the remaining formats that can carry comments
-(OpenClaw, Kimi Code, gjc, MiniMax Code, Raycast — JSON5 and TOML
+(OpenClaw, gjc, MiniMax Code, Raycast — JSON5
 written as whole documents, or generic YAML without source preservation), or
 whenever our own entries were edited, the switch locks and disable refuses rather
 than guessing which edits were yours.
@@ -508,12 +508,14 @@ exported model list before retrying. **Replace** does not bypass the limit. If t
 configuration must stay larger, manage it manually instead of using the Connect switch.
 
 **Formatting is generally not preserved.** Applying parses a config and writes it back
-out, so JSON, JSON5 and TOML may be reformatted and comments in JSON5 or TOML are lost.
-OMP, DSH and Hermes are the exceptions: OMP and Hermes patch only `providers.opencodex`.
+out, so JSON and JSON5 may be reformatted and comments in JSON5 are lost.
+OMP, DSH, Hermes and Kimi Code are the exceptions: OMP and Hermes patch only `providers.opencodex`.
 DSH patches only `[id=llm-pi-ai].config.providers.opencodex` in the Desktop profile patch,
 or `llm-pi-ai.providers.opencodex` in `settings.yaml` when there is no Desktop profile.
 Their YAML writers preserve unrelated provider comments and formatting byte-for-byte. If that exact
-source range cannot be identified safely, the operation refuses instead. For other clients, use
+source range cannot be identified safely, the operation refuses instead. Kimi Code's writer replaces
+only its own `[providers.opencodex]` and `[models."opencodex/…"]` tables in `config.toml`, keeping
+comments and `[[hooks]]` tables, and refuses when those tables are written another way. For other clients, use
 Restore when you need the previous file bytes: the snapshot is a verbatim copy.
 
 **If a value cannot be rewritten faithfully, the switch refuses instead.** The round
@@ -1236,13 +1238,25 @@ Google's Antigravity desktop app (2.15 and newer) and the `agy` CLI (1.2.15 and 
 OpenCodex's gateway. Connect from the dashboard, or from a terminal:
 
 ```bash
-ocx connect antigravity --model <id>   # desktop app: ~/.antigravity/settings.json
+ocx connect antigravity --model <id>   # configure both desktop app settings files
 ocx connect agy                        # agy CLI: a marked shell function in your profiles
 ocx connect antigravity status         # or: ocx connect agy status
 ocx disconnect antigravity             # or: ocx disconnect agy
 ```
 
 Use `--model` only with `ocx connect antigravity` to set the desktop app's default model.
+
+Antigravity 2.15–2.29 reads only `~/.antigravity/settings.json`. Version 2.30 and newer reads only
+`~/.gemini/config/config.json`. App upgrades leave the gateway configuration at its existing path.
+OpenCodex writes both files for fresh installs, upgrades and downgrades without detecting the app
+version. It checks both files before writing either one.
+
+Status lists `~/.gemini/config/config.json` first and `~/.antigravity/settings.json` second.
+It reports `connected` only when both match the OpenCodex gateway. Incomplete wiring is `drifted`.
+
+OpenCodex accepts older single-file Antigravity restore records. Reconnect preserves the original
+legacy restore data and adds a record for the modern file. Disconnect checks and restores only recorded files,
+restoring each independently. Partial write or restore failures keep the recovery data needed for a retry.
 
 Connect records what it replaced. Disconnect puts the original bytes back when the file is unchanged, and
 otherwise reverts only OpenCodex's own entries and keeps your other edits. Antigravity can restore
@@ -1252,8 +1266,10 @@ retry. If OpenCodex reports `agy-profile-restore-required`, open the shell profi
 Restore the complete `agy` block from a copy, including both marker lines and the function between
 them, then retry disconnect or uninstall. OpenCodex removes the whole block and keeps edits outside
 it. You can also restore the saved original profile, which replaces any later edits. An `agy` profile symlink must resolve
-to another supported profile for the same shell family under your home. Antigravity settings must resolve
-to the exact `~/.antigravity/settings.json` path. Restart Antigravity, or open a new terminal for `agy`,
+to another supported profile for the same shell family under your home. Each Antigravity settings file
+must resolve to its own exact path under your canonical home. The parent directories must resolve to
+`.gemini/config` for the modern file and `.antigravity` for the legacy file.
+Restart Antigravity, or open a new terminal for `agy`,
 to apply a change. During disconnect, `agy` skips profiles without a restore record if they cannot be
 resolved or read. `ocx uninstall` disconnects clients with saved restore records
 before removing configuration. If a client cannot be restored, uninstall stops and keeps its record.

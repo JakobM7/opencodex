@@ -67,6 +67,13 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
    * Independent of Desktop's first-party mode. Absent/false = off. */
   cliFirstParty?: boolean;
   /**
+   * Extra Claude Code config directories (`CLAUDE_CONFIG_DIR` homes) the operator registered so
+   * the Connections view reports each one. Read-only: OpenCodex never writes them and never
+   * discovers homes on disk; the first-party toggle keeps acting on the default home only.
+   * Absolute paths or `~/`-relative paths; anything else is ignored.
+   */
+  extraConfigDirs?: string[];
+  /**
    * Opt-in relocation of supported trailing Claude harness notices from system instructions
    * to a user input message on translated routes. Changes the Desktop cache-key prefix.
    * Default: false; only literal true enables it. Native passthrough is unchanged.
@@ -536,7 +543,7 @@ export interface OcxClientConnectionConfig {
 
 export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
   /** Experimental macOS app-server stdout shim; absent or false disables it. */
-  chatgptDesktop?: { appServerShim?: boolean };
+  chatgptDesktop?: { appServerShim?: boolean; spendCredits?: boolean };
   port: number;
   /** Runtime topology role. Absence preserves the historical standalone behavior. */
   runtimeRole?: OcxRuntimeRole;
@@ -862,6 +869,8 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
   subagentEffortCap?: string;
   /** Global model effort overrides, after provider model/wide pins; none means omission. */
   modelPinnedEfforts?: Record<string, string>;
+  /** Optional summary instructions for proxy-generated compaction only (manual and automatic). */
+  compactionAdditionalInstructions?: string;
   compactionRouting?: {
     model: string;
     /** Incoming model allowlist: exact selectors or provider/*; omitted means all models. */
@@ -881,8 +890,11 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
   /** Per-root fan-out ceilings (src/lib/workflow-budget.ts); omitted fields keep 8 / 256 / 64. */
   workflowBudget?: { maxConcurrentChildren?: number; maxPhysicalSends?: number; maxDistinctChildren?: number };
   routedCatalogDefaults?: import("./routed-catalog-defaults").OcxRoutedCatalogDefaultsConfig; // #6872; provider/model declarations win
-  /** Explicit opt-in; resumes Observe only using an existing trusted certificate and endpoints. */
-  desktopCompatibility?: { startOnProxyStart: boolean };
+  /**
+   * Explicit opt-in; resumes Observe using an existing trusted certificate and endpoints.
+   * `routedProviderUnlock` then corrects the Desktop usage gate while another provider has usage.
+   */
+  desktopCompatibility?: { startOnProxyStart: boolean; routedProviderUnlock?: boolean };
   /**
    * Destination model for Codex's own memory pipeline, per phase
    * (src/server/responses/memory-models.ts).
@@ -941,6 +953,12 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    model?: string;
    /** Optional override of intercepted source-model prefixes (default: gpt-6-luna, gpt-5.6-luna). */
    sourceModels?: string[];
+   /**
+    * Optional map from provider id to helper model (#9096). When set, an intercepted helper call
+    * goes to the model mapped to the provider its conversation's last ordinary turn was routed to.
+    * Unknown conversations, unmapped providers and unavailable mapped models keep `model`.
+    */
+   followConversation?: Record<string, string>;
  };
   /**
    * Global auto-review (approval reviewer) selector for every catalog row, written by the
@@ -1381,6 +1399,11 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    * and every other destination are unchanged. Compression runs synchronously on the event loop.
    */
   upstreamRequestCompression?: "off" | "gzip" | "zstd";
+  /**
+   * Answer an ambiguous reset this proxy refuses to replay with a retryable 502 instead of 429.
+   * Codex retries 5xx but never 429; enabling this accepts a possible duplicate inference.
+   */
+  replayRefusalRetryable?: boolean;
   /** Optional lossy shortening of historical native Codex images/tool text. */
   upstreamHistorySlim?: "off" | "codex";
   /**
@@ -1515,6 +1538,10 @@ export interface OcxComboTarget {
 
 export interface OcxComboConfig {
   targets: OcxComboTarget[];
+  /** Ordered failover advances only on confirmed target quota or billing exhaustion. */
+  quotaOnlyFallback?: boolean;
+  /** Require every failover destination to resolve to the original model ID. */
+  preserveFallbackModel?: boolean;
   /** Operator consent for metered targets on a loopback-only proxy. Default false; public listeners still require key consent. */
   allowMeteredTargets?: boolean;
   /** Ordered failover (default), round-robin, weighted random, least-used, or quota reset-window selection. */
@@ -1707,11 +1734,11 @@ export interface OcxAdvisorConfig {
    * or a tool result after the latest user message).
    */
   policy?: "manual" | "preflight" | "adaptive";
-  /** question-only sends only the worker's explicit question and disables automatic consultations. */
-  contextMode?: "context" | "question-only";
+  /** question-only sends only the worker's explicit question and disables automatic consultations; full sends expanded, bounded task history (up to 128,000 characters per message and 512,000 characters total across the transcript). */
+  contextMode?: "context" | "full" | "question-only";
   /** Adaptive task consultation attempts (manual + automatic). Integer 1–3, default 3. */
   maxConsultationsPerTask?: number;
-  /** Advisor fetch timeout (ms). Default 120000. */
+  /** Advisor fetch timeout (ms). Default 600000 (10 minutes). Max 1800000 (30 minutes). */
   timeoutMs?: number;
   /**
    * Operator consent to send task conversation and tool results to the configured Advisor
@@ -1719,6 +1746,10 @@ export interface OcxAdvisorConfig {
    * send task context. `enabled: true` does not grant this, and upgrades do not write it.
    */
   contextSharingConsent?: "v1";
+  /** Auto-mount `opencodex-advisor` MCP + hooks/skills for compatible active client routes. Default: false. */
+  autoMountMcp?: boolean;
+  /** Explicit client selection works independently of auto-mount; absent follows active routes only when auto-mount is enabled. */
+  mcpClients?: string[];
 }
 
 export interface OcxWebSearchSidecarConfig {

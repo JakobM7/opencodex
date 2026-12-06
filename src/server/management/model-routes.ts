@@ -328,7 +328,9 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
       liveModelCount: getProviderLiveModelCount(provider) ?? null,
       newArrivals: recentArrivals.filter(row => !before.has(arrivalKey(row))),
       recentArrivals,
-      catalogRefresh: { status: "skipped", reason: "not-requested", retryable: false },
+      catalogRefresh: config.providers[provider]?.adapter === "agy-acp" && discovery.status === "ok"
+        ? await convergeCodexCatalog()
+        : { status: "skipped", reason: "not-requested", retryable: false },
     });
   }
 
@@ -697,6 +699,9 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
       baseUrl,
       models,
       config,
+      // `baseUrl` is this server's own keyless listener when it is enabled (#9069), or its
+      // loopback bind, which checks no admission key either (#9293).
+      ...(!shouldInjectApiAuthHeader(config) ? { keylessInference: true } : {}),
       ...(modelNames === undefined ? {} : { modelNames }),
     });
     const document = built.document;

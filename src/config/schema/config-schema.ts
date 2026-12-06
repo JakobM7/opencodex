@@ -1,3 +1,4 @@
+import { poolAccountEgressConfigError } from "../../lib/provider-egress";
 import { dashboardTrustedProxySchema } from "../dashboard-trusted-proxy";
 import { MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT } from "../../codex/quota-types";
 import { validRemainingQuotaAccountIds } from "../../codex/account-use-remaining";
@@ -44,6 +45,7 @@ import {
   codexAccountNamespacesSchema,
   modelPinnedEffortsSchema,
   autoReviewOverrideSchema,
+  compactionAdditionalInstructionsSchema,
   compactionRoutingSchema,
   reasoningRetentionSchema,
   memoryModelSettingSchema,
@@ -191,6 +193,9 @@ export const configSchema = z.object({
   // Opt-in outbound request compression (#7247). An unknown codec degrades to identity, matching
   // the guards above: a hand-edit typo must not change what the proxy sends or refuse traffic.
   upstreamRequestCompression: z.enum(["off", "gzip", "zstd"]).optional().catch(undefined),
+  // Opt-in retryable status for an ambiguous reset this proxy refuses to replay. Codex
+  // retries 5xx but never 429; enabling this accepts a possible duplicate inference.
+  replayRefusalRetryable: z.boolean().optional().catch(undefined),
   upstreamHistorySlim: z.enum(["off", "codex"]).optional().catch(undefined),
   // Opt-in inbound body ceiling (#3573). An invalid hand edit degrades to the 256 MiB default
   // rather than failing the parse, matching the outbound guard above: a malformed number must
@@ -238,6 +243,7 @@ export const configSchema = z.object({
   // stripped by load degradation so it cannot reject the providers that carry it.
   autoReviewOverride: autoReviewOverrideSchema.optional(),
   modelPinnedEfforts: modelPinnedEffortsSchema.optional(),
+  compactionAdditionalInstructions: compactionAdditionalInstructionsSchema.optional().catch(undefined),
   compactionRouting: compactionRoutingSchema.optional().catch(undefined),
   compactionRecovery: compactionRecoverySchema.optional().catch(undefined),
   // A bad hand edit disables only this block; writes validate the catch-free leaf first.
@@ -534,6 +540,12 @@ export const configSchema = z.object({
     }
   }
 
+  // A pool account's own route follows the provider egress rules (src/lib/provider-egress.ts).
+  if (Array.isArray(config.codexAccounts)) config.codexAccounts.forEach((account: unknown, index: number) => {
+    const { id, egress } = (account ?? {}) as { id?: unknown; egress?: unknown };
+    const error = poolAccountEgressConfigError(`codexAccounts.${typeof id === "string" ? id : index}.egress`, egress);
+    if (error) ctx.addIssue({ code: "custom", path: ["codexAccounts", index, "egress"], message: error });
+  });
   const accountNamespaces = config.codexAccountNamespaces;
   if (accountNamespaces) {
     const configuredAccountIds = configuredCodexPoolAccountIds(config.codexAccounts);

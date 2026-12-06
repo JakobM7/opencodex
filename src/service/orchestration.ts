@@ -13,7 +13,8 @@ import { diagnoseService } from "./diagnostics";
 import { assertServiceEnvironmentMatchesInstall } from "./guards";
 import { runLaunchctl, launchdEvictionTargets, launchctlBootoutBenign, probeLaunchdLoadState, installLaunchd, startLaunchd, stopLaunchd, statusLaunchd, uninstallLaunchd } from "./launchd";
 import { assertSchedulerRegistrationBeforeStart } from "./repair";
-import { SERVICE_MANAGED_ENV, TASK, plistPath, removeServiceInstallStateRecords, writeServiceInstallState } from "./state";
+import { SERVICE_MANAGED_ENV, TASK, plistPath, preferredWindowsLauncherExtension, preferredWindowsLauncherPath, removeServiceInstallStateRecords, writeServiceInstallState } from "./state";
+import type { WindowsLauncherExtension } from "./windows-scheduler-launcher";
 import type { ServiceBackend } from "./state";
 import { unitPath, isSystemd, installSystemd, startSystemd, stopSystemd, statusSystemd, uninstallSystemd, systemdServiceInstallCleanupOps } from "./systemd";
 import { writeWindowsSchedulerAssets, stageWindowsSchedulerRegistrationXml, removeWindowsSchedulerRegistrationStage, registerFreshWindowsSchedulerTask, recordWindowsSchedulerOwnership, removeNativeWindowsServiceForScheduler, commitWindowsInstall, commitWindowsNativeInstall, type WindowsServiceInstallDeps, startWindows, isWindowsSchedulerEndBenign, stopWindows, statusWindows, statusWindowsXml, uninstallWindows } from "./windows-ops";
@@ -491,7 +492,7 @@ export async function prepareServiceInstall(
     // looping: with nothing registered it binds no orphan, and an unbound survivor
     // refuses instead of being killed by path alone.
     const partA = await (deps.windowsPartA ?? runWindowsServiceStopPartA)({
-      admission: windowsStopAdmission({ orphanDiscovery: true }),
+      admission: { ...windowsStopAdmission({ orphanDiscovery: true }), schedulerInstall: requestedBackend === "scheduler" },
     });
     if (partA.outcome !== "stopped" && partA.outcome !== "absent") {
       throw new Error(`The installed Windows service could not be proven stopped (${partA.outcome}); nothing was replaced. ${describeWindowsPartA(partA)}`);
@@ -526,6 +527,7 @@ export async function prepareServiceInstall(
       const partB = await (deps.windowsPartB ?? confirmWindowsServiceStop)({
         port: target?.endpoint?.port ?? stopPort,
         remainingMs: windowsStopRemainingMs(),
+        schedulerInstall: requestedBackend === "scheduler",
       });
       if (partB.outcome !== "freed") {
         throw new Error(`The service port is not free after the stop; nothing was published or started. ${describeWindowsPartB(partB)}`);
@@ -582,14 +584,16 @@ export async function installServiceSafely(
 }
 
 export interface FreshWindowsSchedulerInstallDeps extends RuntimePreflightDeps {
+  allowUac?: boolean;
   inspectSupervision?: SupervisionInspector;
   supervisionLatch?: SupervisionLatch;
-  stageRegistrationXml?: (attemptNonce: string) => string;
-  register?: (xmlPath: string, attemptNonce: string) => Promise<void>;
+  selectLauncherExtension?: () => WindowsLauncherExtension;
+  stageRegistrationXml?: (attemptNonce: string, extension: WindowsLauncherExtension) => string;
+  register?: (xmlPath: string, attemptNonce: string, options: { allowUac: boolean }) => Promise<void>;
   recordOwnership?: () => boolean;
   prepare?: () => Promise<ServiceInstallPreparationResult | void>;
   removeNativeService?: () => void;
-  publishAssets?: (runtime: DurableBunRuntime) => void;
+  publishAssets?: (runtime: DurableBunRuntime, extension: WindowsLauncherExtension) => void;
   verifyBeforeRun?: (attemptNonce: string) => void | Promise<void>;
   /** Reads the newly registered task; empty or throwing reads are retried before rollback. */
   readSchedulerXml?: () => string;
@@ -597,12 +601,12 @@ export interface FreshWindowsSchedulerInstallDeps extends RuntimePreflightDeps {
   settleSchedulerRead?: (delayMs: number) => void | Promise<void>;
   runTask?: () => void;
   writeState?: (runtime: DurableBunRuntime) => void;
-  rollbackTask?: (attemptNonce: string) => Promise<string | null>;
+  rollbackTask?: typeof rollbackWindowsSchedulerTaskOwnedByAttempt;
   removeStagedXml?: (xmlPath: string) => void;
 }
 
 /**
- * Fresh Windows scheduler install with UAC before the destructive commit.
+ * Fresh Windows scheduler install with optional UAC before the destructive commit.
  *
  * The registration is created but never run before `prepare`: UAC cancellation and
  * create failure therefore cannot stop the existing proxy or trigger its native-routing
@@ -614,8 +618,12 @@ export async function installFreshWindowsSchedulerSafely(
 ): Promise<void> {
   const latch = deps.supervisionLatch ?? createSupervisionLatch();
   assertNoDesktopSupervision(deps.inspectSupervision, latch);
-  const stage = deps.stageRegistrationXml ?? stageWindowsSchedulerRegistrationXml;
-  const register = deps.register ?? registerFreshWindowsSchedulerTask;
+  const allowUac = deps.allowUac === true;
+  // Pin one action for the transaction: optional Windows components can change during UAC or preparation.
+  const launcherExtension = (deps.selectLauncherExtension ?? preferredWindowsLauncherExtension)();
+  const launcher = preferredWindowsLauncherPath(launcherExtension);
+  const stage = deps.stageRegistrationXml ?? ((nonce, extension) => stageWindowsSchedulerRegistrationXml(nonce, { launcherExtension: extension }));
+  const register = deps.register ?? ((path, nonce, options) => registerFreshWindowsSchedulerTask(path, nonce, { ...options, launcherExtension }));
   const recordOwnership = deps.recordOwnership ?? recordWindowsSchedulerOwnership;
   const prepare = deps.prepare ?? (() => prepareServiceInstall("scheduler", {
     inspectSupervision: deps.inspectSupervision, supervisionLatch: latch,
@@ -627,7 +635,7 @@ export async function installFreshWindowsSchedulerSafely(
       deps.readSchedulerXml ?? statusWindowsXml,
       deps.settleSchedulerRead ?? settleDelay,
       liveXml => (
-        windowsTaskRegistrationHealthy(liveXml)
+        windowsTaskRegistrationHealthy(liveXml, undefined, launcher)
         && windowsTaskRegistrationOwnedByAttempt(liveXml, nonce)
       ),
       "The fresh Task Scheduler registration changed before start; it was preserved and not run.",
@@ -636,9 +644,7 @@ export async function installFreshWindowsSchedulerSafely(
   ));
   const runTask = deps.runTask ?? startWindows;
   const writeState = deps.writeState ?? ((runtime: DurableBunRuntime) => writeServiceInstallState("scheduler", undefined, {}, runtime));
-  const rollbackTask = deps.rollbackTask ?? ((attemptNonce: string) => (
-    rollbackWindowsSchedulerTaskOwnedByAttempt(attemptNonce, TASK)
-  ));
+  const rollbackTask = deps.rollbackTask ?? rollbackWindowsSchedulerTaskOwnedByAttempt;
   const removeStagedXml = deps.removeStagedXml ?? ((path: string) => {
     removeWindowsSchedulerRegistrationStage(path);
   });
@@ -651,8 +657,8 @@ export async function installFreshWindowsSchedulerSafely(
   let registered = false;
   let started = false;
   try {
-    stagedXml = stage(attemptNonce);
-    await register(stagedXml, attemptNonce);
+    stagedXml = stage(attemptNonce, launcherExtension);
+    await register(stagedXml, attemptNonce, { allowUac });
     registered = true;
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
 
@@ -672,7 +678,7 @@ export async function installFreshWindowsSchedulerSafely(
     const prepared = await prepare();
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
     removeNativeService();
-    publishAssets(runtime);
+    publishAssets(runtime, launcherExtension);
     await verifyBeforeRun(attemptNonce);
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
     runTask();
@@ -688,7 +694,7 @@ export async function installFreshWindowsSchedulerSafely(
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     if (registered && !started) {
-      const rollback = await rollbackTask(attemptNonce);
+      const rollback = await rollbackTask(attemptNonce, TASK, { allowUac });
       throw new Error(
         `${detail}\n`
         + (rollback

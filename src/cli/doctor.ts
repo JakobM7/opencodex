@@ -37,6 +37,7 @@ import {
 } from "../codex/subagent-model-fallback";
 import { readCatalog, readCodexCatalogPath, readConfiguredDefaultModel } from "../codex/catalog/parsing";
 import { diagnoseCodexShim, findCodexOnPath, isWindowsInteropDir, type CodexShimDiagnostic } from "../codex/shim";
+import { findFirstCodexOnPath, type CodexPathCandidate } from "../codex/shim-path-resolution";
 import { overlayActivationHint } from "../codex/shim-overlay";
 import { providerTableString, rootTomlString } from "../codex/injected-marker";
 import { countPendingOpencodexHistory } from "../codex/history-provider";
@@ -584,6 +585,12 @@ export type CodexEnvKeyReadinessDiagnostic = {
   action: string;
 };
 
+export type CodexDesktopEnvKeyNotice = {
+  envName: string;
+  detail: string;
+  action: string;
+};
+
 /** Shell activation and legacy migration are independent of admission-token readiness. */
 export function formatCodexShimDoctorLines(shim: CodexShimDiagnostic, platform = process.platform): string[] {
   if (platform === "win32" || !shim.installed) return [];
@@ -599,11 +606,23 @@ export function collectCodexEnvKeyReadiness(
   shim: CodexShimDiagnostic,
   serviceTokenPresent: boolean,
   shimActivationShown = false,
+  firstPathCommand?: CodexPathCandidate | null,
 ): CodexEnvKeyReadinessDiagnostic | null {
   if (!configText || rootTomlString(configText, "model_provider") !== "opencodex") return null;
   const envName = providerTableString(configText, "opencodex", "env_key")?.trim();
   const envValue = envName ? ownEnvValue(env, envName) : undefined;
-  if (!envName || envValue?.trim() || shim.healthy || !serviceTokenPresent) return null;
+  if (!envName || envValue?.trim() || !serviceTokenPresent) return null;
+  const legacyPathShadowed = shim.healthy && shim.runnable === undefined
+    && firstPathCommand !== undefined && firstPathCommand !== null && !firstPathCommand.isShim;
+  if (shim.healthy && !legacyPathShadowed) return null;
+  if (legacyPathShadowed) {
+    return {
+      envName,
+      shimState: "inactive",
+      detail: `Codex uses env_key ${envName}, but that variable is unset and PATH resolves 'codex' to ${firstPathCommand.path} instead of the OpenCodex shim; the service token file exists but plain Codex does not load it`,
+      action: `Put the OpenCodex shim ahead of ${firstPathCommand.path} on PATH, run 'ocx codex-shim install' to migrate to the overlay shim, or export ${envName} in the process that starts Codex`,
+    };
+  }
   const shimState = shim.runnable && shim.active === false ? "inactive" : shim.installed ? "unhealthy" : "missing";
   return {
     envName,
@@ -614,6 +633,28 @@ export function collectCodexEnvKeyReadiness(
         ? `Activate the PATH shim as shown under Codex restart safety, or export ${envName} in the process that starts Codex`
         : `${overlayActivationHint()} Or export ${envName} in the process that starts Codex`
       : `Run 'ocx codex-shim install' to repair launch-time token injection, or export ${envName} in the process that starts Codex`,
+  };
+}
+
+/**
+ * Conditional notice for GUI/direct-binary launchers (such as Codex Desktop) whenever
+ * `config.toml` selects `model_provider = "opencodex"` with `env_key` (#9171). Doctor's own
+ * shell environment and CLI shim state cannot establish whether an independently launched GUI
+ * app inherits the variable.
+ */
+export function collectCodexDesktopEnvKeyNotice(
+  configText: string | null,
+  clientRole = false,
+): CodexDesktopEnvKeyNotice | null {
+  if (!configText || rootTomlString(configText, "model_provider") !== "opencodex") return null;
+  const envName = providerTableString(configText, "opencodex", "env_key")?.trim();
+  if (!envName) return null;
+  return {
+    envName,
+    detail: `Codex uses env_key ${envName}; independently launched GUI apps such as Codex Desktop bypass the CLI shim and do not inherit a shell-only ${envName}, so they fail with "Missing environment variable: ${envName}" unless that app's environment provides it`,
+    action: clientRole
+      ? `Supply ${envName} in the GUI launcher's environment (from service-api-token), or connect via Remote Link (local loopback relay with no env var; --desktop-authless is inert on a connected client)`
+      : `Supply ${envName} in the GUI launcher's environment (from service-api-token), or keep Codex on a loopback listener so no env_key is required`,
   };
 }
 
@@ -1134,8 +1175,12 @@ export function proxyDownRestartHint(input: {
    * disk proves an unclean exit, not which signal caused it.
    */
   staleProcessState?: boolean;
+  /** The start error's text when `ocx start` would be refused now (src/cli/startup-refusal-status.ts). */
+  startupRefusal?: string | null;
 }): string | null {
   if (input.proxyRunning) return null;
+  // A restart would meet the same refusal: name it and its recovery step, not a restart command.
+  if (input.startupRefusal) return `The ocx proxy is not running, and starting it is refused. ${input.startupRefusal}`;
   // `serviceViable` alone conflates "no service at all" with "registered but stale or
   // stopped". Only the first wants `install`: re-registering an existing service costs a
   // UAC prompt on Windows and can switch a WinSW backend to Task Scheduler. A conflict
@@ -1479,12 +1524,20 @@ export async function runDoctor(args: string[] = []): Promise<void> {
   const serviceTokenPresent = Boolean(readInstalledServiceToken()?.trim());
   const codexShim = diagnoseCodexShim();
   const codexShimLines = formatCodexShimDoctorLines(codexShim);
+  const legacyPathCommand = codexShim.healthy && codexShim.runnable === undefined
+    ? (() => { try { return findFirstCodexOnPath(); } catch { return null; } })()
+    : undefined;
   const codexEnvKeyReadiness = collectCodexEnvKeyReadiness(
     codexConfigText,
     process.env,
     codexShim,
     serviceTokenPresent,
     codexShimLines.length > 0,
+    legacyPathCommand,
+  );
+  const codexDesktopEnvKeyNotice = collectCodexDesktopEnvKeyNotice(
+    codexConfigText,
+    doctorConfig.runtimeRole === "client",
   );
   // Use the same attested live startup verdict as `ocx status` when the proxy is already
   // identity-verified. A shell-local systemd probe can be a false negative for a system-wide
@@ -1601,6 +1654,10 @@ export async function runDoctor(args: string[] = []): Promise<void> {
   } else {
     console.log("  ok     no broken OpenCodex env_key launch path detected");
   }
+  if (codexDesktopEnvKeyNotice) {
+    console.log(`  note   ${codexDesktopEnvKeyNotice.detail}`);
+    console.log(`         Action: ${codexDesktopEnvKeyNotice.action}`);
+  }
 
   console.log("\nRunning proxy process proxy env (presence only)");
   if (runningProxyEnv.status === "not_running") {
@@ -1663,6 +1720,11 @@ export async function runDoctor(args: string[] = []): Promise<void> {
   }
   console.log("\nCodex native-write coordinator");
   for (const line of formatCoordinatorDoctorLines(inspectCodexCoordinator())) console.log(line);
+  const journalEvidence = (await import("../codex/journal")).describeUnverifiedJournal(resolveCodexHomeDirImpl());
+  if (journalEvidence.length) {
+    console.log("\nCodex recovery journal");
+    for (const line of journalEvidence) console.log(`       ${line}`);
+  }
   const pending = countPendingOpencodexHistory();
   if (pending.failed) {
     if (pending.failureReason === "busy") {
@@ -1696,6 +1758,9 @@ export async function runDoctor(args: string[] = []): Promise<void> {
 
   // Adjacent to the section above because both read Codex's config.toml, and an operator
   // debugging "Codex config" wants the pinned model checked in the same place.
+  // Observed once, before the first section that would recommend `ocx start`, so no line recommends a refused start.
+  const startupRefusal = live || doctorConfig.runtimeRole === "client" ? null : (await (await import("./startup-refusal-status"))
+    .observeStandingStartupRefusal(() => ({ port: doctorConfig.port, hostname: doctorConfig.hostname })))?.message ?? null;
   console.log("\nCodex default model exposure");
   const defaultModelExposure = await collectDefaultModelExposure({ live });
   if (defaultModelExposure.status === "not_exposed") {
@@ -1705,7 +1770,9 @@ export async function runDoctor(args: string[] = []): Promise<void> {
     // Not `!!`: nothing is known to be wrong. The one thing this must never do is report an
     // unread set as a broken pin.
     console.log(`  --     ${defaultModelExposure.detail}`);
-    console.log(`         Action: ${defaultModelExposure.action}`);
+    console.log(`         Action: ${startupRefusal
+      ? "Run 'ocx sync' to write the Codex catalog, then re-run 'ocx doctor'; starting the proxy is refused (see Hints)"
+      : defaultModelExposure.action}`);
   } else {
     console.log(`  ok     ${defaultModelExposure.detail}`);
   }
@@ -1809,6 +1876,7 @@ export async function runDoctor(args: string[] = []): Promise<void> {
       port: doctorConfig.port,
       hostname: doctorConfig.hostname,
     }),
+    startupRefusal,
   });
   if (proxyDown) hints.push(proxyDown);
   for (const row of providerApiKeys) {

@@ -96,6 +96,20 @@ entrypoint, npm CLI, native and full Node digest streams stay unread, with a nul
 
 PATH-only candidate selection, autostart wrappers, global/vendor fallback,
 app/Store/MSIX bundles and version-manager ownership remain unverified and unmanaged.
+
+`src/codex/cli-windows-standalone-provenance.ts` recognizes OpenAI's standalone installer
+before that predicate runs, when no candidate is configured or `CODEX_CLI_PATH` names that
+installer's own `codex.exe`. The visible bin directory is `Programs\OpenAI\Codex\bin` under the
+known-folder LocalAppData from `src/codex/windows-local-appdata.ts`, never an environment value.
+It must be a junction to `<root>\packages\standalone\current\bin`, and `current` must be a junction
+to `<root>\packages\standalone\releases\<version>-<target>`. Each junction is read by name while
+`src/codex/windows-installation-files.ts` holds its parent directory. The release's
+`codex-package.json` (layout 1, entrypoint `bin\codex.exe`, directory named `<version>-<target>`)
+and `bin\codex.exe` are then held under their canonical names, and both junctions must read back
+unchanged. The report is `standalone-unverified`, unmanaged and unattested, with `package-manifest`
+version evidence. It does not establish which `codex` PATH selects. The plan refuses it as
+`not_managed` before any registry query or process scan. Every other layout keeps the deferred report.
+
 The explicit `attest` report stays observation-only. Only the production plan predicate
 creates private plan evidence; copying a public report cannot enable Windows planning.
 Refusals retain fixed gate codes and available native/derivation reason codes in a report-keyed
@@ -133,8 +147,11 @@ children. ARM64 is unsupported.
 It starts only an explicit drive-absolute `.exe` plus argv: `CreateProcessW(CREATE_SUSPENDED)`,
 assignment to a non-inheritable Job, then `ResumeThread`. Installer/verifier Jobs have a random
 global name and protected current-user DACL for durable read-only recovery; other Jobs stay unnamed.
-An existing named object refuses creation. Normal execution uses original handles; no PID reopen,
-shell, breakaway fallback, process-count limit or kill-on-close limit. Assignment/resume failures
+An existing named object refuses creation. Update invocations use original handles; no PID reopen,
+shell, breakaway fallback, process-count limit or kill-on-close limit (non-update callers such as the
+foreground advisory probe may opt into `killOnJobClose: true`, which pairs
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` with `PROC_THREAD_ATTRIBUTE_JOB_LIST` before `CreateProcessW`
+so assignment is atomic with process creation and no unassigned process can exist). Assignment/resume failures
 reap the original suspended primary before user code; failed termination retains an unknown owner.
 `STARTUPINFOEXW` and an explicitly rooted attribute buffer whitelist exactly the three owned,
 inheritable stdio handles with `bInheritHandles=TRUE`. Parent read/event/Job/process/thread handles

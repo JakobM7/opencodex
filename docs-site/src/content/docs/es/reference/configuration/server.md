@@ -14,6 +14,7 @@ La configuración del servidor controla la forma en que el proxy local escucha, 
 | Campo | Tipo | Predeterminado | Descripción |
 | --- | --- | --- | --- |
 | `completeOnMaxOutputTokens?` | `boolean` | `false` | Activa la finalización de las respuestas de texto de Responses traducidas que cumplan las condiciones y alcancen el límite de tokens. El texto sigue truncado; se aplican las exclusiones anteriores. |
+| `replayRefusalRetryable?` | `boolean` | `false` | Activa la opción de responder a un restablecimiento ambiguo que este proxy se niega a reproducir con HTTP 502 y `x-should-retry: true` en lugar de 429 y `false`. Es posible que la solicitud ya se haya ejecutado aguas arriba, por lo que activarlo puede duplicar la inferencia y la facturación. Úselo para clientes como Codex que reintentan 5xx pero nunca 429. Reinicie el proxy para aplicarlo. |
 | `port` | `number` | `10100` | Puerto de escucha proxy. |
 | `hostname?` | `string` | `"127.0.0.1"` | Dirección de escucha. Fuera de loopback exige una clave de cliente configurada en `config.apiKeys` o un token compartido de datos, resuelto en este orden: `OPENCODEX_API_AUTH_TOKEN`, `OCX_API_TOKEN_FILE` y el archivo instalado `service-api-token`, accesible solo por su propietario. Consulta [Acceso remoto](#remote-access). |
 | `proxy?` | `string` | — | URL de proxy de salida HTTP(S) o SOCKS5 (`socks5://host:port`), `${ENV_VAR}` o `"auto"`. Las URL HTTP se aplican a `HTTP_PROXY` / `HTTPS_PROXY` si no están definidas. SOCKS5 utiliza el transporte de OpenCodex y también se expone mediante `ALL_PROXY` (`ocx start --socks5`); en este proceso se elimina el `HTTP(S)_PROXY` heredado. Loopback permanece en `NO_PROXY`. `"auto"` lee una vez al iniciar la configuración estática HTTP/HTTPS de WinINET en Windows o de macOS. Las variables HTTP(S) heredadas omiten esa detección; en macOS también lo hacen `ALL_PROXY`/`all_proxy`. Windows conserva por separado `http=` y `https=`; un `ProxyServer` sin prefijo se aplica a ambos. macOS convierte las IP literales, `*` y el patrón válido `*.<domain>` en la exclusión `.<domain>` de Bun. Este patrón también excluye el dominio raíz `<domain>`. Los rangos de enlace local exactos `169.254/16`, `169.254.0.0/16` y `fe80::/10` se omiten con un diagnóstico: sus IP literales usan el proxy. Otros CIDR, patrones y excepciones de host simple hacen que se rechace la detección sin alterar el entorno del proxy. No se siguen configuraciones desactivadas o mal formadas, PAC/WPAD, configuraciones que solo usan SOCKS ni cambios en vivo. Reinicie después de cambiar los ajustes del sistema. |
@@ -24,6 +25,7 @@ La configuración del servidor controla la forma en que el proxy local escucha, 
 | `oauthOpenBrowser?` | `boolean` | `true` | Permite abrir el navegador en la máquina que ejecuta el proxy al iniciar sesión. Omitir el campo o usar `true` conserva esa apertura; solo `false` la desactiva. Es útil si necesita otro perfil de navegador o si el panel está en otra máquina: el inicio de sesión comienza igualmente y se devuelve y muestra la URL. `POST /api/oauth/login` y `POST /api/codex-auth/login` admiten un booleano `openBrowser` por solicitud que tiene prioridad sobre este ajuste; el panel ofrece la misma opción junto al botón de inicio de sesión. Ambas rutas informan `browserLaunch`: `started`, `failed` (el panel indica que no se pudo abrir) o `skipped`. Los flujos con código de dispositivo nunca abren el navegador. |
 | `codexAuthMethod?` | `"auto" \| "device-only"` | `"auto"` | Cómo se autorizan los inicios de sesión de cuentas del grupo de ChatGPT/Codex (`POST /api/codex-auth/login`: las acciones de añadir y volver a autenticar del panel de control y `ocx account login openai`). Omitir el campo o usar `"auto"` conserva el comportamiento existente: un inicio de sesión en el navegador con devolución de llamada a localhost, salvo que quien llama pida el flujo de dispositivo. `"device-only"` hace que todos esos inicios de sesión usen el flujo con código de dispositivo aunque no se haya pedido, así que un concentrador sin pantalla nunca inicia un inicio de sesión con devolución de llamada a localhost; la respuesta incluye entonces `authMethod: "device-only"`, y el panel de control y la CLI indican que el proxy lo exige. La reautenticación mantiene sus comprobaciones de identidad de la misma cuenta. No afecta a los inicios de sesión de otros proveedores ni al de la cuenta principal nativa. Se lee al iniciar el proxy: reinicie el proxy para aplicar un cambio. Si el archivo contiene un valor no válido, el inicio del proxy y `ocx config validate` avisan de que se usará `"auto"`. |
 | `connectTimeoutMs?` | `number` | `200000` (público) / desactivado (local) | Plazo por intento desde el envío hasta el primer encabezado del proveedor, incluidos DNS, TCP, TLS y la espera de encabezados. Termina antes del cuerpo y es independiente de `stallTimeoutSec`. Sin configurar, un destino local (loopback, privado o nombre `.local`/`.lan`) no tiene plazo y uno público usa 200 s. Un valor positivo se aplica a ambos; `0` o un valor no positivo desactiva el plazo en todos. Así un modelo local puede dedicar minutos al prefill sin interrumpir un turno sano. |
+| `search.timeoutMs?` | `number` | `200000` | Plazo total en milisegundos para la búsqueda alojada de `/v1/alpha/search`. Un plazo mayor permite esperar más de 200 segundos sin recibir datos, incluso a través de SOCKS5. |
 | `offlineResendWaitSec?` | `number` | desactivado | Espera opcional después de que el nombre del proveedor no se resuelva (DNS `ENOTFOUND` o `EAI_AGAIN`), por ejemplo cuando un portátil se despierta o cambia de Wi-Fi. OpenCodex comprueba una vez por segundo el DNS del nombre que resuelve la solicitud (el del proveedor, o el del proxy de salida cuando uno la transporta) durante hasta esta cantidad de segundos (máximo 300) y luego reenvía la solicitud una vez. Nada llegó al proveedor, así que el reenvío no puede repetir su trabajo, y cuenta dentro del presupuesto de envíos existente de la solicitud. Solo espera el primer envío de una solicitud `/v1/responses`: un combo pasa a su siguiente miembro, y una conexión rechazada o inaccesible, una dirección IP literal del proveedor o del proxy, un fallo en un reintento posterior, un segundo fallo de DNS, una espera agotada o una solicitud cancelada devuelven el error original de inmediato. Cada comprobación de DNS también está limitada por la espera y por la cancelación del cliente. Vertex AI y Antigravity (Google Cloud Code Assist), Kiro, Cursor, Zed, Command Code y MiMo Free gestionan su propio transporte y mantienen su propio comportamiento de reintento; Google AI Studio directo usa la espera. Sin configurar o `0` mantiene el 502 inmediato actual. |
 | `shutdownTimeoutMs?` | `number` | `5000` | Plazo para finalizar los turnos de forma ordenada antes de abortar los que sigan activos. |
 | `websockets?` | `boolean` | `false` | Anuncie y admita la ruta Responses WebSocket orientada al cliente. False mantiene a los clientes en HTTP / SSE; no desactiva una optimización WS canónica elegible de ChatGPT. Las solicitudes de entrada completa pueden reutilizar una conexión ascendente dentro de la misma credencial, cuenta, subproceso y turno seleccionados; la política de enlace cambiada o la identidad faltante mantienen las solicitudes en conexiones separadas. Esto no recorta la entrada HTTP ni crea ID de respuesta anterior. |
@@ -55,7 +57,7 @@ La configuración del servidor controla la forma en que el proxy local escucha, 
 | `resetCreditAutoRedeem?` | `{ enabled?: boolean; leadTimeMinutes?: number }` | desactivado | Activación explícita: canjear el crédito de restablecimiento más pronto de la cuenta principal Codex `leadTimeMinutes` (1–60, por defecto 10) antes de que expire. Cada intento vuelve a leer la lista de crédito ascendente primero y se salta cuando el crédito se ha ido (por ejemplo, canjeado a mano); `redeem_request_id` Es journalizado en `$OPENCODEX_HOME/reset-credit-auto-redeem.json` antes de la llamada, por lo que un bloqueo reproduce la misma solicitud idempotente en lugar de gastar un segundo crédito. Los servidores que comparten este directorio de configuración coordinan las reservas y liquidaciones para que un proceso no reemplace el registro de solicitud de otro. Los registros solo llevan una clave de cuenta hash. |
 | `syncResumeHistory?` | `boolean` | `true` | Compatibilidad reversible con el historial de Codex App. Los metadatos originales se respaldan y se restauran mediante `ocx stop` / `ocx restore`. |
 | `spendPoolAliases?` | `Record<string, string>` | Sin configurar | Mapa explícito de alias históricos de grupos, calculados con sal, a proveedores canónicos. Mantenga esta clave en el nivel superior, fuera de `spend`. Véase [Continuidad histórica de los grupos](#historical-pool-continuity). |
-| `shadowCallIntercept?` | `{ enabled?: boolean; model?: string; sourceModels?: string[] }` | desactivado | Redirige llamadas auxiliares reconocidas de Codex al modelo elegido, conservando su esfuerzo de razonamiento. Los prefijos predeterminados son `gpt-6-luna` y `gpt-5.6-luna`. El panel ofrece un interruptor por origen; las generaciones Terra (`gpt-6.1-terra` y `gpt-5.6-terra`) y el antiguo `gpt-5.4-mini` permanecen desactivados hasta seleccionarlos. Debe quedar al menos un origen activo; desactiva el interruptor principal para detener todas las llamadas de sombra. |
+| `shadowCallIntercept?` | `{ enabled?: boolean; model?: string; sourceModels?: string[]; followConversation?: Record<string, string> }` | desactivado | Redirige llamadas auxiliares reconocidas de Codex al modelo elegido, conservando su esfuerzo de razonamiento. Los prefijos predeterminados son `gpt-6-luna` y `gpt-5.6-luna`. El panel ofrece un interruptor por origen; las generaciones Terra (`gpt-6.1-terra` y `gpt-5.6-terra`) y el antiguo `gpt-5.4-mini` permanecen desactivados hasta seleccionarlos. Debe quedar al menos un origen activo; desactiva el interruptor principal para detener todas las llamadas de sombra. |
 | `memoryModels?` | `{ extract?: { model: string; reasoningEffort?: string }; consolidation?: { model: string; reasoningEffort?: string } }` | desactivado | Enruta las dos fases de memoria de Codex a un modelo elegido, con un esfuerzo de razonamiento opcional por fase. Véase [Enrutamiento de memoria](#memory-routing). |
 | `webSearchSidecar?` | `OcxWebSearchSidecarConfig` | activado si está disponible | Opciones del asistente de búsqueda web. |
 | `visionSidecar?` | `OcxVisionSidecarConfig` | activado si está disponible | Opciones del asistente de descripción de imágenes. |
@@ -81,7 +83,9 @@ El resumen del panel ofrece dos opciones independientes: conservar el razonamien
 
 Este ejemplo conserva el razonamiento `encrypted_content` al cambiar a un modelo conocido dentro del mismo destino nativo de ChatGPT y con la misma credencial. Establezca `accountSwitch` en `true` solo si desea el reenvío experimental entre cuentas. Si cambian tanto el modelo como la cuenta, deben estar activadas ambas opciones. La política se aplica a cada destino nativo real de un Combo y a los reintentos del grupo; no habilita la retención para destinos de terceros ni para los que usan claves API.
 
-La retención permite que OpenCodex reenvíe el texto cifrado recibido; no confirma que el proveedor acepte o reutilice ese razonamiento. Un rechazo de descifrado detectado activa la recuperación existente con limpieza limitada, y ese rechazo tiene prioridad sobre ambas opciones. Las referencias de respuestas y conversaciones, los ID de razonamiento ajeno, las restricciones de cuenta de los archivos subidos y el aislamiento de la caché mantienen sus propias reglas de propiedad. Los bloques de compactación nativa conservan su limpieza habitual; el saneamiento nativo directo de `/v1/responses/compact` no cambia.
+La retención permite que OpenCodex reenvíe el texto cifrado del razonamiento recibido. Que el proveedor lo acepte y reutilice depende del destino. Un rechazo de descifrado detectado activa la recuperación existente con limpieza limitada, y el registro de ese rechazo tiene prioridad sobre ambas opciones. Las referencias de respuestas y conversaciones, los ID de razonamiento ajeno, las restricciones de cuenta de los archivos subidos y el aislamiento de la caché siguen sus propias reglas de propiedad.
+
+Los elementos de compactación nativa siguen una regla aparte en los turnos ordinarios de Responses. Si OpenCodex detecta un cambio de modelo, proveedor, destino, adaptador o credencial de servicio en la misma conversación de reproducción, sustituye el elemento de compactación opaco por una nota que indica que el resumen anterior no está disponible. Esto incluye un cambio solo de modelo en el mismo destino de ChatGPT y con la misma credencial, aunque `modelSwitch` esté activado. Cuando la identidad coincide o no se puede resolver la identidad de servicio anterior, OpenCodex reenvía los elementos de compactación opacos solo a destinos cuyas capacidades permiten reproducir la compactación nativa, y solo si no se aplica ninguna otra limpieza de toda la solicitud. Un rechazo de descifrado recordado y su reintento de recuperación, una limpieza por cambio de cuenta que elimina el estado de continuación, y un respaldo de compactación o de bloqueo estricto hacia un destino fuera del dominio de credenciales provocan la misma sustitución. Si el elemento se reenvía, el destino determina qué puede leer de él.
 
 Utilice `GET /api/native-reasoning-retention` para leer los booleanos efectivos y `PUT` con un objeto booleano parcial para modificarlos. `PUT` con JSON `null` restaura ambos valores predeterminados. Los campos no válidos y las claves desconocidas se rechazan; un bloque mal formado en el archivo desactiva la retención y genera una advertencia. Los cambios desde el panel o la API se aplican a las solicitudes posteriores. Los cambios locales con `ocx config set/unset` requieren reiniciar el proxy.
 
@@ -117,6 +121,8 @@ La página **Subagentes** del dashboard muestra los límites efectivos y permite
 Mientras que el canónico ChatGPT upstream WebSocket espera el primer evento Responses después de enviar el marco de creación, observa la vitalidad en lugar de una fecha límite fija. Cuando el socket admite pings de protocolo, el proxy lo hace cada 15 segundos. Cualquier trama entrante (cuota, metadatos de respuesta o un pong) restablece un reloj de silencio de 90 segundos, por lo que un socket sin soporte de ping aún permanece activo en sus propias tramas, y solo 90 segundos sin nada en absoluto establece la solicitud como un HTTP 504 con un error `upstream_no_response`. Por lo tanto, un origen lento pero vivo espera la fecha límite del cliente o la `connectTimeoutMs` (200 s por defecto para destinos públicos, desactivado para locales salvo configuración explícita), lo que ocurra primero; un tiempo de espera de conexión que se dispara después de que se envió el marco de creación se establece como el mismo 504. Un zócalo que se cierra o comete errores antes del primer evento Responses se establece como un HTTP 502 con `upstream_closed_before_response`. El proxy no vuelve a intentar ninguno de los estados por sí mismo: la trama ya puede estar ejecutándose aguas arriba, por lo que el cliente aplica su propia política de reintento exactamente como lo haría cuando se conecta directamente al backend. La única excepción es que 502 en un proveedor que optó por `retryOnReset`, se describe a continuación. Una vez que la respuesta ha comenzado, una gota más tarde las superficies dentro de la corriente como antes. `stallTimeoutSec` no está relacionado con esta ventana.
 
 Un envío ordinario HTTP tiene un tercer caso. Cuando la conexión muere antes de que llegue cualquier cabecera de respuesta, el proxy no puede decir si el modelo ya procesó la solicitud, por lo que se niega a enviarla de nuevo y responde HTTP 429 con `upstream_reset_replay_refused`. El estado es deliberado: un 5xx aquí es una instrucción para la mayoría de los clientes, incluido el Codex, para enviar todo el turno de nuevo, que es el duplicado que existe la negativa a evitar. No `Retry-After` se adjunta, y la respuesta lleva `x-should-retry: false`, que los oficiales OpenAI y Anthropic SDK leen antes de sus propias reglas de estado - sin él, esos clientes vuelven a intentar un 429 en su propio horario y vuelven a enviar el turno de todos modos. El mismo comportamiento de rechazo de reproducción se aplica en `/v1/responses` y `/v1/chat/completions`, ya sea que la solicitud se reenvíe de forma nativa o se traduzca. Las solicitudes `/v1/messages` enrutadas se traducen a través de Responses y proyectan el mismo estado, código y encabezados de reintento en una envolvente de error en forma de Anthropic. El proxy no realiza rotación de claves, conmutación por error de cuenta o repetición del mismo objetivo en él, ni registra el rechazo como evidencia de límite de tasa o cuota contra la credencial que tenía. Las solicitudes del lado de la herramienta de llamada, como la visión y la búsqueda web, se reproducen normalmente, porque repetirlas no puede duplicar un turno.
+
+Esa política terminal es la predeterminada. Establezca el campo de nivel superior `replayRefusalRetryable` en `true` para responder al mismo rechazo con HTTP 502 y `x-should-retry: true` en su lugar. Está pensado para clientes como Codex que reintentan 5xx pero nunca 429; el turno aguas arriba ya puede haberse ejecutado, por lo que la opción acepta una posible inferencia y facturación duplicadas. El valor predeterminado sigue siendo 429/false, y los errores deterministas de contrato conservan sus cabeceras no reintentables independientemente de este ajuste. Reinicie el proxy para aplicarlo.
 
 Las solicitudes nativas ChatGPT Responses y compactas HTTP cuyas cadenas serializadas JSON son de al menos 1 MiB en UTF-8 usan cargas de byte-búfer para evitar que Bun restablezca una carga de cadena grande antes de que lleguen los encabezados de respuesta. Esto conserva el contenido de la solicitud y no permite reintentos automáticos. Un restablecimiento de conexión genuino sigue la política de rechazo de reproducción anterior.
 
@@ -228,6 +234,20 @@ OCX_FRESH_CONNECTION_HOSTS="api.example.com, relay.example.net" ocx start
 El valor es una lista separada por comas de nombres de host. El emparejamiento es insensible a las mayúsculas, cubre cada host nombrado y sus subdominios, e ignora los puntos principales, por lo que `.example.com` y `example.com` coinciden ambos con `api.example.com`. No incluya un esquema, puerto o ruta. Una variable vacía o sin establecer deja el comportamiento de conexión predeterminado sin cambios.
 
 Un envío coincidente lleva `Connection: close` y se envía con keep-alive deshabilitado. La decisión se toma en contra de la dirección realmente utilizada en el cable, por lo que todavía se aplica cuando un proveedor de transporte reescribe el destino después de la selección de credenciales. La latencia por solicitud aumenta ligeramente para esos hosts, ya que cada solicitud paga un nuevo protocolo TCP y TLS; nombre solo los hosts que lo necesitan.
+
+<a id="tls-compatibility-for-specific-upstream-hosts"></a>
+
+## Compatibilidad TLS para hosts de origen específicos
+
+Algunas rutas de red ascendentes restablecen las conexiones cuando el protocolo de enlace TLS ofrece un intercambio de claves híbrido poscuántico. Para probar un intercambio de claves solo clásico para los hosts nombrados en las rutas HTTP de Responses y Chat nativo, defina esta variable de entorno antes de iniciar OpenCodex:
+
+```bash
+OCX_TLS_CLASSICAL_GROUPS_HOSTS="api.example.com" ocx start
+```
+
+El valor es una lista separada por comas de nombres de host. La coincidencia no distingue entre mayúsculas y minúsculas, incluye subdominios e ignora un punto DNS final; omita esquemas, puertos y rutas. La opción afecta solo a las solicitudes HTTPS a los hosts coincidentes y conserva la verificación de certificados. Elimina el grupo híbrido poscuántico para esas conexiones, así que úsela solo para los extremos que necesiten esta solución de compatibilidad. Sin definir o vacía mantiene el comportamiento TLS predeterminado del entorno de ejecución.
+
+Una solicitud coincidente que use `FetchSession` debe proporcionar su configuración TLS en la propia solicitud. Las solicitudes coincidentes que usan transportes personalizados o perfiles TLS se rechazan porque no se pueden inspeccionar sus ajustes de seguridad. Las demás solicitudes no se ven afectadas.
 
 <a id="remote-access"></a>
 
@@ -587,15 +607,18 @@ Auto auth selecciona la suscripción cuando se encuentra la autenticación Claud
 
 ## Solicitudes retenidas después de la compactación
 
-Para los proveedores traducidos y las puertas de enlace Responses enrutadas, OpenCodex enmarca automáticamente las solicitudes de usuario de texto plano antes del último punto de control Codex legible como contexto histórico. Pide que no se repitan los informes de los puestos de control completados; el texto retenido sigue estando disponible para los trabajos pendientes dentro de su autorización vigente. La entrada posterior del usuario tiene prioridad, incluidas pausas, cancelaciones y cambios de alcance. Un punto de control no otorga ningún permiso nuevo.
+En los proveedores que requieren traducción y en las pasarelas Responses enrutadas, OpenCodex marca como contexto histórico las solicitudes de usuario de texto plano anteriores al último punto de control legible de Codex. También marca las tareas externas que el cliente reproduce antes de ese punto como entradas independientes. Las tareas que el resumen da por terminadas no deben repetirse. Los detalles siguen disponibles para el trabajo pendiente dentro de su autorización vigente. Las entradas posteriores del usuario tienen prioridad, incluidas las pausas, cancelaciones y modificaciones del alcance. El punto de control no concede nuevos permisos.
 
-Esto está habilitado de forma predeterminada y no necesita configuración. Se conservan el texto original de la solicitud y el historial canónico de hilos/reproducción. El paso nativo OpenAI Responses, los giros de resumen, los envoltorios de contexto, las imágenes/archivos y los elementos de asistente/herramienta no se modifican. El encuadre se aplica a los puntos de control de texto sin formato que comienzan con el prefijo de resumen de Codex; los puntos de control decodificados de OpenCodex conservan su guía de continuación existente. El sintetizador del lado del cliente gira usando el indicador de compactación estándar de Codex también evita el encuadre. El encuadre es una instrucción rápida, por lo que el comportamiento del modelo puede variar.
+Este comportamiento está habilitado de forma predeterminada. Se conservan el texto original, los bloques de contenido y el historial canónico del hilo. El reenvío nativo a OpenAI Responses, los envoltorios de contexto, las imágenes y archivos, los mensajes del asistente y los resultados vinculados a una llamada de herramienta conservan su tratamiento habitual. La marca se aplica a los puntos de control portátiles legibles y a los de texto plano que comienzan con el prefijo de resumen de Codex. Los puntos de control que OpenCodex decodifica conservan sus instrucciones de continuación. El modelo recibe la marca como parte del prompt y su comportamiento puede variar. [Detalles del tratamiento de las solicitudes de resumen](/reference/configuration/server/#retained-requests-after-compaction).
 
 <a id="compaction-routing"></a>
 
 ## Enrutamiento de compactación
 
 En **Tablero → Visión de conjunto → Enrutamiento de compactación**, elija un modelo, que activa que se aplica a, un esfuerzo de razonamiento opcional, y si la anulación cubre todos los modelos de origen o sólo fuentes seleccionadas. Para las fuentes seleccionadas, compruebe los modelos individuales o las entradas `provider/*` de todo el proveedor y, a continuación, haga clic en **Guardar**. Seleccione **Usar el modelo de conversación** y guarde para eliminar la anulación. Los cambios se aplican a la siguiente solicitud de compactación sin reiniciar el proxy.
+
+Para personalizar solo los resúmenes que genera OpenCodex, complete **Instrucciones adicionales para el resumen** o configure la cadena `compactionAdditionalInstructions` de nivel superior en `config.json` (hasta 8192 caracteres).
+**Mostrar los prompts de compactación integrados** muestra el prompt estándar y la variante de Anthropic que conserva el prefijo de caché. Se aplica a los resúmenes automáticos y manuales generados por OpenCodex, con o sin un modelo de compactación alternativo. No modifica la compactación nativa ni los puntos de control locales creados por el cliente. Si deja el campo vacío o solo con espacios, el prompt original no cambia. El texto adicional se envía al proveedor que genera el resumen; no incluya secretos.
 
 Establecer `compactionRouting` en OpenCodex `config.json` para anular las solicitudes de compactación del modelo Codex. La configuración está desactivada cuando se omite.
 
@@ -709,6 +732,57 @@ Los ids de modelo sin proveedor que coincidan son elegibles para interceptación
 }
 ```
 
+<a id="use-a-failover-combo-as-the-shadow-target"></a>
+
+### Usar un combo de conmutación por error como objetivo de sombra
+
+Para que las llamadas auxiliares interceptadas tengan un respaldo, crea un combo `failover` con tu
+ruta preferida en primer lugar. Por ejemplo, si tienes configuradas rutas de suscripción de OpenAI y
+Anthropic, crea el combo y selecciónalo como objetivo de sombra con el prefijo `combo/`. Sustituye
+los ID de modelo por los de tu configuración.
+
+```sh
+ocx combo set title-helpers --strategy failover --targets "openai/gpt-5.6-sol,anthropic/claude-haiku-5-5" --quota-only-fallback on
+ocx models shadow set combo/title-helpers --enabled on
+```
+
+En este ejemplo, el combo solo prueba el siguiente objetivo elegible si se confirma el agotamiento
+de cuota o facturación antes de que empiece la salida. Si el proveedor aplica un límite de frecuencia
+temporal a una solicitud, el cliente recibe ese error. Si el primer objetivo sigue en enfriamiento por
+un límite temporal, el combo devuelve `503 Service Unavailable` sin contactar con ningún objetivo.
+Configura `--quota-only-fallback off` en el combo para permitir la conmutación ante otros fallos
+reintentables antes de que empiece la salida.
+
+Consulta [Combos](/es/guides/combos/) para la elegibilidad de los objetivos y el
+[consentimiento de fallback medido](/es/guides/combos/#metered-fallback-consent).
+
+### Seguir al proveedor de la conversación
+
+`followConversation` asigna un modelo auxiliar a cada id de proveedor. Con este mapa, una llamada
+auxiliar interceptada va al modelo asignado al proveedor al que se enrutó el último turno ordinario de la
+misma conversación de Codex, identificada por las cabeceras `thread-id` y `session-id`. Un turno
+fija el proveedor en cuanto se enruta, así que un turno que luego falla o se cancela también lo cambia. Cada
+hilo de subagente guarda su propio registro, así que un turno de un subagente en otro proveedor no cambia
+el proveedor que siguen las llamadas auxiliares de su padre. Una
+conversación desconocida, un proveedor sin asignación o un modelo asignado que no se resuelve usan
+`model` como antes, incluido el rechazo `intercept_target_unavailable`. El registro vive solo en
+memoria, guarda como máximo 2048 conversaciones y empieza vacío tras un reinicio. La ruta registra el
+motivo `shadow-follow-conversation`. Configúralo con `PUT /api/shadow-call-settings`,
+`ocx models shadow set --follow-conversation <provider=model,...|off>` o en la página Modelos. Asignar `openai` a `gpt-6-luna` deja nativas las llamadas auxiliares de esa conversación.
+
+```json
+{
+  "shadowCallIntercept": {
+    "enabled": true,
+    "model": "gpt-5.5",
+    "followConversation": {
+      "anthropic": "anthropic/claude-haiku-5-5",
+      "openai": "gpt-6-luna"
+    }
+  }
+}
+```
+
 <a id="when-the-target-is-unavailable"></a>
 
 ### Cuando el objetivo no está disponible
@@ -727,7 +801,7 @@ Deshabilitar (`PATCH /api/providers?name=<provider>` con `disabled: true`) o eli
 | --- | --- | --- | --- |
 | `provider?` | `string` | selección automática OpenAI | Proveedor `openai-responses` explícito personalizado con clave API para `/v1/images/generations` y `/v1/images/edits`. Los ids gestionados por el registro son rechazados. |
 | `timeoutMs?` | `number` | `300000` | Tiempo de espera de solicitud completa para una solicitud de imágenes independiente. |
-| `videoProvider?` | `string` | xAI | Proveedor con clave de API que atiende el puente `video_gen` dentro del turno con su propio `baseUrl` y clave. `xai` queda fijado a `https://api.x.ai/v1`; se rechazan los demás identificadores del registro. Un valor inutilizable devuelve su error en cada llamada a `video_gen` y no envía nada. Consulta [Puente de video](/es/guides/video-bridge/#elegir-el-proveedor-de-video). |
+| `videoProvider?` | `string` | xAI | Proveedor con clave de API que atiende el puente `video_gen` dentro del turno con su propio `baseUrl` y clave, en el protocolo que indica su `videoApi`. `xai` queda fijado a `https://api.x.ai/v1`; se rechazan los demás identificadores del registro. Un valor inutilizable devuelve su error en cada llamada a `video_gen` y no envía nada. También es el destino de una solicitud pública a `/v1/videos` cuyo `model` no nombra un proveedor. Consulta [Puente de video](/es/guides/video-bridge/#elegir-el-proveedor-de-video). |
 
 La selección explícita falla cuando el proveedor falta, está inhabilitado, es incompatible o carece de una clave utilizable; nunca vuelve a caer en otra cadena de pago. El punto final debe implementar las OpenAI Imágenes API trayectorias y la forma de respuesta esperada por Codex. `videoProvider` sigue la misma regla: un valor inutilizable responde a cada llamada a `video_gen` con su error y no envía nada.
 

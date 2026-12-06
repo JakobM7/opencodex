@@ -160,6 +160,9 @@ export function warnDegradedTopLevelOptIns(rawParsed: unknown, validated: OcxCon
   if (chatgptDesktop) console.warn(`⚠️  config.json ${chatgptDesktop} — the whole chatgptDesktop block is ignored, so the ChatGPT desktop integration reads as off`);
   warnDegradedStreamMode(rawParsed, validated);
   warnDegradedCompactionRouting(rawParsed, validated);
+  if (rawConfigRecord(rawParsed)?.compactionAdditionalInstructions !== undefined && validated.compactionAdditionalInstructions === undefined) {
+    console.warn("⚠️  invalid compactionAdditionalInstructions ignored; using only the built-in compaction prompt");
+  }
   warnDegradedMemoryModels(rawParsed, validated);
   warnDegradedTelemetry(rawParsed);
   // The schema replaces a malformed policy with { allProfiles: false }, which silently turns every Aside profile off (#6757).
@@ -770,6 +773,15 @@ export function normalizePersistedClaudeCode(claudeCode: unknown): OcxConfig["cl
   // A malformed hand edit must not arm CLI interception or discard the whole config.
   if (Object.hasOwn(normalized, "cliFirstParty") && typeof normalized.cliFirstParty !== "boolean") {
     delete normalized.cliFirstParty;
+  }
+  // A read-only list of extra Claude homes: keep trimmed non-empty strings, drop anything else.
+  if (Object.hasOwn(normalized, "extraConfigDirs")) {
+    const raw = normalized.extraConfigDirs;
+    const kept = Array.isArray(raw)
+      ? raw.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).map(entry => entry.trim())
+      : [];
+    if (kept.length > 0) normalized.extraConfigDirs = kept;
+    else delete normalized.extraConfigDirs;
   }
   if (Object.hasOwn(normalized, "subagentEffort") && !isClaudeSubagentEffort(normalized.subagentEffort)) {
     delete normalized.subagentEffort;

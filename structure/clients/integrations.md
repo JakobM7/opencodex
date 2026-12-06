@@ -194,7 +194,7 @@ provider block in `models.yml`; default presets and proxy routing in `config.yml
 
 TOML temporal scalars cannot survive the JSON-cloned merge representation with their types
 intact. The common parser refuses documents containing them before either status or mutation
-proceeds, including nested arrays and inline tables. Quoted date strings remain supported.
+proceeds, including nested arrays and inline tables. Quoted date strings remain supported. YAML serializers quote leading-dot numeric strings, including exponent forms, in keys and values to preserve their string types. Kimi Code's `config.toml` is patched in place by `src/integrations/toml-source.ts` (#9152): only the owned `[providers.opencodex]` and `[models."opencodex/…"]` tables are replaced, so comments, `[[array]]` tables and sibling edits survive, and a layout that cannot be patched that way is refused rather than re-rendered.
 
 ## Catalog visibility
 
@@ -319,7 +319,7 @@ New records pair the exact contribution fingerprints with semantic fingerprints 
 sort JSON object keys while preserving array order. Existing records without the semantic companion
 fall back to comparing the recorded generated contribution when the catalog has not moved. This
 keeps old records readable while preventing a client's formatting-only key reorder from
-masquerading as a protected edit.
+masquerading as a protected edit. On the shared JSON files for Qoder, Qoder CN and OpenCode, a clean Advisor MCP companion write advances `fileFingerprint` but not the journal `resultFingerprint`, so Undo sees drift and requires confirmation.
 
 > Decision record: [ADR-0091](../decisions/ADR-0091-ownership-axes.md)
 
@@ -531,7 +531,7 @@ Kilo owns only `provider.opencodex` in the first existing global file among `kil
 `kilo.jsonc`. Parse accepts one leading UTF-8 BOM, JSONC comments (including CR, LF and CRLF line endings) and trailing
 commas after actual members, but refuses a comma in an otherwise empty container; serialize rewrites the whole file as pretty JSON, so comments in other keys are
 not preserved. Kilo and OpenCode participate in the implicit owned-catalog fan-out; unowned, removed or hand-edited blocks are never claimed or overwritten. Remote admission uses
-the same `{env:OPENCODEX_KILO_API_KEY}` / `x-opencodex-api-key` rule as OpenCode.
+the same `{env:OPENCODEX_KILO_API_KEY}` / `x-opencodex-api-key` rule as OpenCode. OpenCode refuses an unset `{env:…}` reference before sending (#9069), so the callers that resolve the destination from the serving process's own admission policy, `exportContextOf` (managed integration and refresh) and `/api/client-config`, set `keylessInference` whenever `shouldInjectApiAuthHeader` is false (the enabled unauthenticated loopback listener, or a plain loopback bind, #9293), and the export then writes the non-secret `opencodex-loopback` placeholder as `apiKey` in both generations; never a loopback URL alone (an SSH forward to an authenticated listener has one too), so the CLI-built `ocx export --client opencode` and the launcher, which pair a probed endpoint with saved config, keep the reference.
 All candidate files are inspected through the no-follow, bounded parser before status or
 any operation that adds or replaces a block. If another candidate defines
 `provider.opencodex`, status reports a conflict with every competing path in

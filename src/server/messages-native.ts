@@ -4,7 +4,7 @@ import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
 import { upstreamErrorIsLocal } from "./request-log-failure-detail";
 import { boundedMessagesDisplayCount, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
-import { attachComboFailureEvidence, isProxyError, markProxyError } from "../lib/client-error-body";
+import { attachComboFailureEvidence, isProxyError, markProxyError, markProxyQuotaExhaustion } from "../lib/client-error-body";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/account-auto-pause";
 import { createPhysicalSendReporter, reportDispatchSends, type RequestExecutionBudget, type SingleUseDispatchPermit } from "../lib/request-execution-budget";
 import { createInferenceSendBudget, expandInferenceOAuthSendBudget } from "./inference/context";
@@ -67,7 +67,7 @@ import {
   isTransientUpstreamStatus,
   markResponseNonReplayable,
   prepareSameTarget429Wait,
-  REPLAY_REFUSED_STATUS,
+  replayRefusedStatus,
   retainReplayRefusal,
   UpstreamRetryEvidenceError,
   TRANSIENT_RETRY_MAX_ATTEMPTS,
@@ -137,6 +137,7 @@ import {
   type RequestLogContext,
 } from "./request-log";
 import { recordKeyAttemptFailure } from "./request-log-key-failure";
+import { recordObservedServedModel } from "../usage/log";
 import { fetchWithHeaderTimeout, physicalSendObserverInit, providerFetch, safeHostLabel, sendWithConnectionPolicy } from "./responses/fetch-helpers";
 import { isLocalUpstream } from "../lib/local-upstream";
 import { resolveConnectTimeoutMs, resolveJsonBodyReadTimeoutMs } from "../stall-timeout";
@@ -276,7 +277,11 @@ function observeNativeMessagesChunks(
 const MODEL_ECHO_SCAN_BYTES = 64 * 1024;
 
 /** The `message_start` frame with `message.model` set to `model`, or undefined for any other frame. */
-function messageStartWithModel(frame: string, model: string): { text: string; canonicalError: boolean } | undefined {
+function messageStartWithModel(
+  frame: string,
+  model: string,
+  observeUpstreamModel?: (upstreamModel: unknown) => void,
+): { text: string; canonicalError: boolean } | undefined {
   const lines = frame.split(/\r\n|\r|\n/);
   const data = lines
     .map(line => sseFieldValue(line, "data"))
@@ -286,6 +291,8 @@ function messageStartWithModel(frame: string, model: string): { text: string; ca
   let parsed: unknown;
   try { parsed = JSON.parse(data); } catch { return undefined; }
   if (!isRec(parsed) || parsed.type !== "message_start" || !isRec(parsed.message)) return undefined;
+  // The upstream's own model is read before the client's selector overwrites it.
+  observeUpstreamModel?.(parsed.message.model);
   parsed.message.model = model;
   const replacement = `data: ${JSON.stringify(parsed)}`;
   // Keep the original canonical framing for error-tagged starts. The final filter
@@ -311,7 +318,12 @@ function messageStartWithModel(frame: string, model: string): { text: string; ca
  * (`responsesSseToAnthropicSse` is given the requested model). Works on bytes: frames before and
  * including `message_start` are split on the blank line, and everything after is relayed as is.
  */
-export function echoRequestedModel(body: ReadableStream<Uint8Array>, model: string, frames: MessagesSseFrameContext): ReadableStream<Uint8Array> {
+export function echoRequestedModel(
+  body: ReadableStream<Uint8Array>,
+  model: string,
+  frames: MessagesSseFrameContext,
+  observeUpstreamModel?: (upstreamModel: unknown) => void,
+): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -389,7 +401,7 @@ export function echoRequestedModel(body: ReadableStream<Uint8Array>, model: stri
           start = end;
           index = end;
           const decoded = decoder.decode(frame);
-          const rewritten = messageStartWithModel(decoded, model);
+          const rewritten = messageStartWithModel(decoded, model, observeUpstreamModel);
           // A bare CR completes the frame now. A later LF belongs to that same delimiter.
           if (endsOnCr) {
             if (end - carried === value.byteLength) {
@@ -559,7 +571,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       const response = markProxyError(fail(429, message, "rate_limit_error"), date === undefined ? undefined : "usage");
       const advice = error.retryAfterSeconds !== null ? formatClientRetryAfter(error.retryAfterSeconds) : undefined;
       if (advice !== undefined) response.headers.set("retry-after", advice);
-      return response;
+      return error.usageLimit !== null && logCtx.comboQuotaOnlyFallback ? markProxyQuotaExhaustion(response) : response;
     }
     if (error instanceof OAuthAccountPausedError) return markProxyError(fail(403, publicOAuthAuthenticationErrorMessage(error), "permission_error"), publicOAuthErrorPresentation(error));
     if (error instanceof OAuthLoginRequiredError) return markProxyError(fail(401, publicOAuthAuthenticationErrorMessage(error), "authentication_error"), publicOAuthErrorPresentation(error));
@@ -1144,7 +1156,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       ? restoreOAuthToolNamesInSse(observed, activeRequest.oauthToolNames, translatorBudget)
       : observed;
     const frames = new MessagesSseFrameContext();
-    const echoed = echoRequestedModel(renamed, options.echoModel ?? requestedModel, frames);
+    const echoed = echoRequestedModel(renamed, options.echoModel ?? requestedModel, frames,
+      upstreamModel => recordObservedServedModel(logCtx, upstreamModel));
     let toolRefusal: string | undefined;
     const source = clientDeclaredEmptyToolCatalog
       ? guardNativeMessagesEmptyToolCatalog(echoed, translatorBudget, message => {
@@ -1320,6 +1333,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }
     throw error;
   }
+  // Record the upstream's own model before the client's selector replaces it below.
+  recordObservedServedModel(logCtx, message.model);
   // The client's selector, not the wire id, as the translated lane answers.
   message.model = options.echoModel ?? requestedModel;
   const serialized = JSON.stringify(message);
@@ -1388,7 +1403,7 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, finis
   const safeMessage = redactSecretString(classified.message);
   const replayRefusal = isReplayRefusalResponse(response);
   const transient = !replayRefusal && isTransientUpstreamStatus(response.status);
-  const status = replayRefusal ? REPLAY_REFUSED_STATUS : transient ? 529 : response.status;
+  const status = replayRefusal ? replayRefusedStatus() : transient ? 529 : response.status;
   const upstreamRetryAfter = response.headers.get("retry-after");
   const retryAfter = replayRefusal
     ? undefined

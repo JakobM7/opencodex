@@ -30,6 +30,8 @@ ocx start --socks5-off
 
 无人监督的 Link Child 处理退出信号时，会在每次写入前核对连接，并在关闭监听器前恢复 Codex 原生配置及受管理的 Grok。服务/Desktop、sibling、重启交接和父进程 stop 收据会保留配置。退出中的重启请求返回 `409 runtime_stopping`。强制终止可能跳过信号处理，仍需父进程 `ocx stop` 的恢复路径。
 
+在 Windows x64 上，如果 WMI 未返回匹配的服务包装进程的所有者，OpenCodex 可以通过运行中进程的句柄核实 Windows 帐户和进程创建时间。无法确认所有者时，该进程将继续运行。如果错误明确指出任务计划程序的注册问题，请用 `ocx service status` 查看注册状态。
+
 停止正在运行的代理（按 PID），移除 PID 文件；独立运行的所有者还会恢复原生 Codex。如果安装了受管后台服务，`ocx stop` 还会先停止该服务，这样它就无法重新拉起代理。Web 仪表盘侧栏的代理拉杆拉到底时，在多数后端执行同样的操作（`POST /api/stop`），但 Windows 任务计划程序除外：任务结束后包装器仍可能重新拉起代理，只有运行在代理之外的 stop 才能在恢复客户端配置前确认这个重启窗口，因此仪表盘会以 `respawnable_service` 拒绝、不做任何更改，并提示改用 `ocx stop`。
 
 对于已连接的 hub 客户端，`ocx stop`（包括成功的 API 停止）会保留连接所拥有的 Codex 路由、模型目录和 Grok 配置。`ocx start` 使用这些保留的配置恢复服务，不会重新注入路由。要让 Codex 回到自己的账户，请运行 `ocx disconnect`；若已恢复为原生路由，要重新应用连接路由，请运行 `ocx sync --restart-codex`。
@@ -71,6 +73,8 @@ ocx eject back
 为更早期的开发构建提供显式恢复，这些构建在可逆备份支持存在之前就重映射了 Codex App 历史记录。如果其历史数据库已被锁定，请先关闭 Codex。
 
 这是范围很广且具有破坏性的重标记：所有包含用户消息且当前标记为 `opencodex` 的线程都会改标为 `openai`，`exec` 会规范化为 `cli`，并设置事件标记。正常的专用提供方历史记录也在范围内。请先备份状态，并且仅在确实需要这一完整范围时执行。
+
+如果某个线程的历史记录只剩 `.jsonl.zst` 文件、最后一条记录末尾没有换行符，或从文件末尾读取最多 16 MiB 仍无法判定末尾记录的格式，预检会报告 `history_rollout_uninspectable`，并在更改标签前停止。请保留现有文件。此命令不会重建移动应用的对话索引。
 
 ### `ocx recover-history --ocx-compaction <thread-id> --yes`
 
@@ -257,7 +261,11 @@ ocx service uninstall
 
 在 Windows 上，`ocx service status` 会单独报告 Task Scheduler 注册状态和已身份验证的 OpenCodex 代理可达性。它不会打印本地化的 `schtasks` 表格，因此在不同 Windows 代码页下摘要仍然可读。
 
-在 Windows 上，创建 Task Scheduler 条目需要提升权限。识别到本地化的访问被拒绝文本时，会沿用现有的指导路径。如果该文本不可读，则回退要求命令形态为 `/create /tn opencodex-proxy /xml <non-empty-path> /f`，状态为 1，并且令牌明确为非提升权限；这时仪表盘的 Startup Safety 操作可以自动请求 UAC。如果该回退无法判断令牌状态，它会保留原始调度器错误。外部任务和操作绝不会发出自动提升标记。请批准仪表盘的 UAC 提示，或在提升权限的 PowerShell 窗口中重新运行 `ocx service install`。
+在 Windows 上使用任务计划程序全新安装时，CLI 会先尝试以当前权限注册任务。如果访问被拒绝，可在以管理员身份打开的 PowerShell 中运行 `ocx service install --scheduler`，或运行 `ocx service install --scheduler --allow-uac`，允许 Windows 请求提升权限。省略该选项时，注册任务和安装失败后的清理均不会触发 UAC 提示。如果回滚时尝试删除任务，且能够验证删除结果，CLI 会报告任务是否仍已注册。每次安装失败后，请先运行 `ocx service status` 查看状态，再重试。该选项仅适用于显式执行的任务计划程序 `service install` 命令。提升权限仍需批准，安装也可能失败。
+
+如果 Windows 任务计划程序中没有 OpenCodex 的任务，OpenCodex 会在不加 `/f` 的情况下注册任务。`ocx service install` 识别到访问被拒绝时会报告错误，不会弹出 UAC 提示。在仪表盘中为任务计划程序选择**安装**会运行 `ocx service install --allow-uac`，允许 CLI 在 Windows 拒绝注册时请求提升权限。
+
+使用 `/f` 替换自己的现有任务时，如果确认进程未提升权限，OpenCodex 也可以将退出码 1 判定为访问被拒绝。仪表盘只会为**安装**单独尝试提升权限并重试。**修复**会自行处理所需的权限提升。
 
 如果启动时报告 `another process owns the runtime mutation lease`，或者 `ocx service status` 显示 `Runtime mutation lease busy`，说明即使代理没有在运行，这个租约也在阻止启动或服务变更。消息中包含锁路径、记录的 PID、该 PID 当前是否存活、能获取时的可执行文件名，以及租约已持有的时长。进程身份未经验证：PID 可能已被复用，因此存活状态和可执行文件名描述的是当前占用该 PID 的进程。请等待操作结束后重试；不要仅凭这个 PID 删除锁或终止进程。当租约时长超过 30 秒且记录的 PID 已不再存活时，之后的变更操作可以回收这个过期租约；`ocx service status` 只查看它，不会回收。
 
@@ -341,6 +349,8 @@ Unix 包管理器升级保留私有 wrapper；未激活时，请加载输出的�
 在 Linux 上，如果后台服务记录的启动器是 mise 的包启动器（`<tool>/latest/node_modules/.bin/ocx`，而不是 mise shim），服务会自动跟随 `mise upgrade`：新版本稳定后约十秒内，它会排空进行中的请求并在新版本上重启；如果 mise 之后清理了它正在运行的版本，也会以同样方式恢复。在 macOS 上、通过 mise shim 安装的服务以及前台代理，请在升级后自行重启（macOS 上先运行 `ocx service repair`）。
 
 从 npm 自更新 opencodex。稳定版安装使用 `@latest`；预览版安装保持在 `@preview`，除非你传入 `--tag latest|preview`。它会检测源码检出，并提示你改为运行 `git pull && bun install`；如果你已经是该标签的最新版本，则不会执行任何操作。对于 npm 安装，它会在停止任何进程之前，对 Unix 缓存的所有权和访问权限执行有界检查。嵌套符号链接会通过 `lstat` 检查但不会跟随；Windows 会明确跳过这项仅适用于 Unix 的检查。检查失败时，更新会在托盘和代理仍运行的情况下中止。随后才会在替换文件之前停止正在运行的代理；已安装的服务会自动重建并启动，而前台安装则会打印 `ocx start` 作为下一步。持久化前，仪表板更新记录会隐去用户配置文件/缓存路径以及 UID/GID 值。
+
+预览版的命名为 `X.Y.Z-preview.<date>` 或 `X.Y.Z-preview.<date>.<attempt>`，例如 `2.100.6-preview.20261119.1`；次数是该日期的发布序号。在 preview 通道中，预览版依次按基础版本、日期、次数比较，没有次数的版本视为次数 0。在任一通道中，只有当稳定版的基础版本高于预览版时，才会向预览版安装提供该稳定版；稳定通道从不提供预览版。这些规则适用于更新检查、通知和仪表盘的更新提示。`ocx update` 本身只要所选标签指向的版本与已安装版本不同就会安装它，因此在预览版安装上运行 `ocx update --tag latest` 会切换到当前稳定版，即使其基础版本并不更高。
 
 ```bash
 ocx update

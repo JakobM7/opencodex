@@ -28,6 +28,7 @@ import { providerEgressConfigError } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
 import {
   MODEL_ADAPTER_OVERRIDE_ALLOWED,
+  OCX_VIDEO_APIS,
   pinnedWireAdapter,
   PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS,
   THINKING_DISPLAY_VALUES,
@@ -59,6 +60,9 @@ export { chatgptDesktopConfigIssue, chatgptDesktopSchema } from "./chatgpt-deskt
 export function isUsableApiKeySecret(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value === value.trim();
 }
+
+export const MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS = 8192;
+export const compactionAdditionalInstructionsSchema = z.string().transform(value => value.replace(/\r\n?/g, "\n")).pipe(z.string().max(MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS));
 
 export const compactionRoutingSchema = z.object({
   model: z.string().trim().min(1),
@@ -429,6 +433,7 @@ export const providerConfigSchema = z.object({
   supportsNativeCompactEndpoint: z.boolean().optional(),
   allowEncryptedV2AgentTasks: z.boolean().optional(),
   allowPrivateNetwork: z.boolean().optional(),
+  videoApi: z.enum(OCX_VIDEO_APIS).optional(),
   // Per-provider egress (#2894): absent inherits the global proxy decision, "direct"/null
   // refuses it, and an http(s) or socks5 URL replaces it for this provider only.
   proxy: providerProxySchema.optional(),

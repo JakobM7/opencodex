@@ -56,6 +56,22 @@ export function isNonReplayableResponse(response: Response): boolean {
 }
 
 /**
+ * The marker for a gateway status this proxy synthesized from an authoritative upstream refusal
+ * that ended the turn before any output. Such an attempt is slow only because the upstream
+ * queued it; the slow-attempt guard exists for the failed attempt that streamed, so it does
+ * not apply. Replay safety stays the caller's decision, exactly as for any other status.
+ */
+const authoritativePreOutputRefusals = new WeakSet<Response>();
+
+export function markAuthoritativePreOutputRefusal(response: Response): void {
+  authoritativePreOutputRefusals.add(response);
+}
+
+export function isAuthoritativePreOutputRefusal(response: Response): boolean {
+  return authoritativePreOutputRefusals.has(response);
+}
+
+/**
  * The narrower marker: responses this proxy synthesized as a replay refusal.
  *
  * {@link isNonReplayableResponse} answers "must not be sent again", which the WebSocket
@@ -114,6 +130,25 @@ export function isReplayRefusalCode(code: unknown): boolean {
 
 /** Client-facing status for {@link UPSTREAM_RESET_REPLAY_REFUSED_CODE}. */
 export const REPLAY_REFUSED_STATUS = 429;
+/** Retryable client-facing status for the same refusal, used by the opt-in below. */
+export const REPLAY_REFUSED_STATUS_RETRYABLE = 502;
+
+let replayRefusalRetryable = false;
+
+/**
+ * Opt in to answering an ambiguous reset refusal with a retryable 502 instead of 429.
+ *
+ * Codex's client retries 5xx but never 429. The default stays 429 because the request
+ * may already have run upstream; an operator who accepts that duplicate-inference risk
+ * can make the refusal retryable. The proxy's own send/replay guards are unchanged.
+ */
+export function setReplayRefusalRetryable(value: boolean): void {
+  replayRefusalRetryable = value === true;
+}
+
+export function replayRefusedStatus(): number {
+  return replayRefusalRetryable ? REPLAY_REFUSED_STATUS_RETRYABLE : REPLAY_REFUSED_STATUS;
+}
 
 /**
  * The header every surface attaches to a replay refusal, and its only accepted value.
@@ -128,10 +163,14 @@ export const REPLAY_REFUSED_STATUS = 429;
 export const REPLAY_REFUSAL_NO_RETRY_HEADER = "x-should-retry";
 export const REPLAY_REFUSAL_NO_RETRY_VALUE = "false";
 
+export function replayRefusalNoRetryValue(): string {
+  return replayRefusalRetryable ? "true" : REPLAY_REFUSAL_NO_RETRY_VALUE;
+}
+
 /** Spreadable form for the surfaces that build their headers as an object literal. */
-export const REPLAY_REFUSAL_CLIENT_HEADERS: Readonly<Record<string, string>> = Object.freeze({
-  [REPLAY_REFUSAL_NO_RETRY_HEADER]: REPLAY_REFUSAL_NO_RETRY_VALUE,
-});
+export function replayRefusalClientHeaders(): Readonly<Record<string, string>> {
+  return { [REPLAY_REFUSAL_NO_RETRY_HEADER]: replayRefusalNoRetryValue() };
+}
 
 /**
  * Apply the one client-facing retry policy a refusal carries: no wait, and no automatic resend.
@@ -141,6 +180,18 @@ export const REPLAY_REFUSAL_CLIENT_HEADERS: Readonly<Record<string, string>> = O
  * hands a retrying client a turn it may already have run.
  */
 export function applyReplayRefusalClientHeaders(headers: Headers): void {
+  headers.delete("retry-after");
+  headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, replayRefusalNoRetryValue());
+}
+
+/**
+ * Headers for a deterministic contract error that must never be retried.
+ *
+ * Unlike a replay refusal, this is not an ambiguous transport outcome: another send
+ * cannot change the answer, and must not repeat a hosted effect. It therefore keeps
+ * the terminal x-should-retry value even when replayRefusalRetryable is enabled.
+ */
+export function applyTerminalRefusalClientHeaders(headers: Headers): void {
   headers.delete("retry-after");
   headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
 }
@@ -406,8 +457,11 @@ export function isConnectionResetError(err: unknown): boolean {
   const code = (err as { code?: unknown }).code;
   if (code === "ECONNRESET" || code === "EPIPE") return true;
   const msg = err.message.toLowerCase();
+  // Bun reports a retired pooled socket as "The connection was closed."
+  // Callers still decide whether that reset may be replayed.
   return msg.includes("socket connection was closed unexpectedly")
-    || msg.includes("connection reset by peer");
+    || msg.includes("connection reset by peer")
+    || msg.includes("the connection was closed.");
 }
 
 export function retryAfterDelayMs(headers: Headers): number | undefined {
@@ -691,8 +745,8 @@ export function replayRefusalResponse(): Response {
     code: UPSTREAM_RESET_REPLAY_REFUSED_CODE,
     message: "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
   } }), {
-    status: REPLAY_REFUSED_STATUS,
-    headers: { "content-type": "application/json", ...REPLAY_REFUSAL_CLIENT_HEADERS },
+    status: replayRefusedStatus(),
+    headers: { "content-type": "application/json", ...replayRefusalClientHeaders() },
   });
   return retainReplayRefusal(response);
 }
@@ -959,7 +1013,8 @@ export async function fetchWithTransientRetry(
     // thing about its own failure, so the ladder stops and hands the response back untouched.
     if (res.ok || !isTransientUpstreamStatus(res.status) || isNonReplayableResponse(res)
       || res.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) return res;
-    if (opts.abortSignal?.aborted || Date.now() - attemptStart > slowAttemptMs) return res;
+    if (opts.abortSignal?.aborted
+      || (Date.now() - attemptStart > slowAttemptMs && !isAuthoritativePreOutputRefusal(res))) return res;
     // A 5xx that says the input does not fit is deterministic: resending the same body is
     // refused the same way, so it goes back for the caller to classify (#8127).
     if (await isContextOverflowResponse(res, opts.abortSignal)) return res;

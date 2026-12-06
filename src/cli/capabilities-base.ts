@@ -245,6 +245,7 @@ export const CAPABILITIES: readonly Capability[] = [
       { name: "--json", value: "boolean", summary: "Emit a versioned plan or result." },
       { name: "--tag", value: "string", summary: "Select latest or preview for the legacy update or plan." },
       { name: "--version", value: "string", summary: "Select an exact version for a plan or apply." },
+      { name: "--allow-downgrade", value: "boolean", summary: "With --version, permit a version older than the installed one (not below 2.97.0)." },
       { name: "--expect-plan", value: "string", summary: "Require the apply plan to match this planToken." },
       { name: "--not-after", value: "string", summary: "Refuse mutation after this Unix millisecond deadline." },
       { name: "--desktop", value: "boolean", summary: "Update a Windows Desktop installation headlessly (signature-verified MSI)." },
@@ -353,6 +354,13 @@ export const CAPABILITIES: readonly Capability[] = [
     json: "envelope",
     details: ["Omitting provider discovers OAuth providers and includes configured families. JSON is {accounts,notes}, not a raw server account array.","Default listing is observational. --quota can probe provider quotas; --refresh is only acted on together with --quota. A refresh observation is not pending-account validation consent."],
     usage: "ocx account list [provider] [--all] [--quota [--refresh]] [--json]",
+  },
+  {
+    command: ["account", "agy"],
+    summary: "Register and manually select a host-local Antigravity ACP sign-in.",
+    routes: [{ method: "GET", path: "/api/antigravity-acp/accounts" }, { method: "POST", path: "/api/antigravity-acp/accounts" }], flags: [], mutates: true, json: "none",
+    usage: "ocx account agy list | add <name> | use <name|default> | remove <name>",
+    details: ["List is read-only. Add opens agy's interactive login. Use applies to new ACP turns. Remove deletes a named local profile. Removing the selected profile restores the default."],
   },
   {
     command: ["account","import-orca"],
