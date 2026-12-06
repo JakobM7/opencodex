@@ -680,21 +680,19 @@ describe("Pi serializer (accept criterion 2)", () => {
   test("provider envelope names the OpenAI-compatible dialect and the loopback placeholder", () => {
     const provider = piConfig().providers.opencodex!;
     expect(provider.baseUrl).toBe(BASE_URL);
-    expect(provider.api).toBe("openai-completions");
+    expect(provider.api).toBe("openai-responses");
     expect(provider.apiKey).toBe(LOOPBACK_API_KEY_PLACEHOLDER);
-    expect(provider.compat?.sendSessionAffinityHeaders).toBe(true);
+    expect(provider.compat?.sessionAffinityFormat).toBe("openai");
     expect(buildClientContribution("pi", ctx()).fragments[0]!.value).toEqual(provider);
   });
 
-  test("tells Pi to send system instead of developer, on export and contribution alike (#5664)", () => {
-    // Pi sends `developer` for reasoning models; the native Chat route forwards roles verbatim,
-    // and upstreams such as DashScope compatible-mode reject that role with a 400.
+  test("preserves developer-role system prompts and Responses affinity in Pi", () => {
     expect(piConfig().providers.opencodex!.compat).toEqual({
-      sendSessionAffinityHeaders: true,
-      supportsDeveloperRole: false,
+      sessionAffinityFormat: "openai",
+      supportsDeveloperRole: true,
     });
     expect(buildClientContribution("pi", ctx()).fragments[0]!.value)
-      .toHaveProperty("compat.supportsDeveloperRole", false);
+      .toHaveProperty("compat.supportsDeveloperRole", true);
   });
 
   test("cost is omitted on every entry — zeros would assert routed models are free", () => {
@@ -1374,11 +1372,11 @@ describe("EXPORT_CLIENTS registry", () => {
   "providers": {
     "opencodex": {
       "baseUrl": "http://127.0.0.1:10100/v1",
-      "api": "openai-completions",
+      "api": "openai-responses",
       "apiKey": "opencodex-loopback",
       "compat": {
-        "sendSessionAffinityHeaders": true,
-        "supportsDeveloperRole": false
+        "sessionAffinityFormat": "openai",
+        "supportsDeveloperRole": true
       },
       "models": [
         {

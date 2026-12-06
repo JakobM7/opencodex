@@ -31,11 +31,11 @@ an unauthenticated loopback proxy; it does not configure remote admission.
   "providers": {
     "opencodex": {
       "baseUrl": "http://127.0.0.1:10100/v1",
-      "api": "openai-completions",
+      "api": "openai-responses",
       "apiKey": "opencodex-loopback",
       "compat": {
-        "sendSessionAffinityHeaders": true,
-        "supportsDeveloperRole": false
+        "sessionAffinityFormat": "openai",
+        "supportsDeveloperRole": true
       },
       "models": [
         {
@@ -51,9 +51,9 @@ an unauthenticated loopback proxy; it does not configure remote admission.
 }
 ```
 
-Generated Pi providers enable `compat.sendSessionAffinityHeaders`. Keep this flag when merging or manually editing the provider: Pi supplies a stable session identity and OpenCodex derives canonical OpenCode Go affinity from it. Pi may omit the identity when `cacheRetention` is `none`.
+Pi uses `/v1/responses` with `compat.sessionAffinityFormat: "openai"` to send a stable session identifier. Pi may omit it when `cacheRetention` is `none`.
 
-Generated Pi providers also set `compat.supportsDeveloperRole` to `false`, so Pi sends its system prompt as `system` instead of `developer`. OpenCodex forwards Chat Completions roles as sent, and several OpenAI-compatible upstreams reject `developer` with a 400; every upstream accepts `system`.
+With `compat.supportsDeveloperRole: true`, Pi sends the system prompt for reasoning models in a leading `developer` item. This keeps it in the cacheable input prefix for GPT-6.2. OpenCodex maintains these settings when it refreshes the managed Pi model catalog.
 
 Model ids are the proxy's canonical selectors, so routed models appear as `provider/model`
 (`anthropic/claude-opus-5`) and native OpenAI slugs stay unprefixed (`gpt-5.6-sol`). The `name`

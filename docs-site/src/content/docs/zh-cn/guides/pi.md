@@ -26,11 +26,11 @@ JSON 之后会显示目标路径、合并警告、回环使用提示，以及具
   "providers": {
     "opencodex": {
       "baseUrl": "http://127.0.0.1:10100/v1",
-      "api": "openai-completions",
+      "api": "openai-responses",
       "apiKey": "opencodex-loopback",
       "compat": {
-        "sendSessionAffinityHeaders": true,
-        "supportsDeveloperRole": false
+        "sessionAffinityFormat": "openai",
+        "supportsDeveloperRole": true
       },
       "models": [
         {
@@ -46,9 +46,7 @@ JSON 之后会显示目标路径、合并警告、回环使用提示，以及具
 }
 ```
 
-生成的 Pi 提供方配置启用了 `compat.sendSessionAffinityHeaders`。合并或手动编辑提供方时请保留该设置：Pi 提供稳定的会话标识，OpenCodex 据此为规范的 OpenCode Go 目标生成会话亲和标识。`cacheRetention` 为 `none` 时，Pi 可能不发送会话标识。
-
-生成的 Pi 提供方配置还会把 `compat.supportsDeveloperRole` 设为 `false`，使 Pi 以 `system` 而不是 `developer` 角色发送系统提示词。OpenCodex 按原样转发 Chat Completions 角色，而部分 OpenAI 兼容上游会以 400 拒绝 `developer`；所有上游都接受 `system`。
+Pi 通过 `/v1/responses` 和 `compat.sessionAffinityFormat: "openai"` 发送稳定的会话标识。启用 `compat.supportsDeveloperRole: true` 后，Pi 将推理模型的系统提示词作为首条 `developer` 消息发送，方便 GPT-6.2 从缓存中复用。
 
 模型 id 是代理的规范选择器，因此已路由模型会显示为 `provider/model`（`anthropic/claude-opus-5`），而原生 OpenAI slug 会保持不带前缀（`gpt-5.6-sol`）。`name` 后缀 - `(anthropic)`、`(native)`、`(routed)` - 负责让两个同名但来自不同上游的模型在 Pi 的选择器中可区分。
 

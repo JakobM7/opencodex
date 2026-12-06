@@ -26,11 +26,11 @@ JSON に続いて、保存先、マージに関する警告、ループバック
   "providers": {
     "opencodex": {
       "baseUrl": "http://127.0.0.1:10100/v1",
-      "api": "openai-completions",
+      "api": "openai-responses",
       "apiKey": "opencodex-loopback",
       "compat": {
-        "sendSessionAffinityHeaders": true,
-        "supportsDeveloperRole": false
+        "sessionAffinityFormat": "openai",
+        "supportsDeveloperRole": true
       },
       "models": [
         {
@@ -46,9 +46,7 @@ JSON に続いて、保存先、マージに関する警告、ループバック
 }
 ```
 
-生成される Pi プロバイダーでは `compat.sendSessionAffinityHeaders` が有効です。設定をマージしたり手動で編集したりする際も、このフラグを保持してください。Pi が送る安定したセッション識別子から、OpenCodex が正規の OpenCode Go 接続先用の affinity を生成します。`cacheRetention` が `none` の場合、Pi は識別子を送信しないことがあります。
-
-生成される Pi プロバイダーでは `compat.supportsDeveloperRole` も `false` に設定され、Pi はシステムプロンプトを `developer` ではなく `system` ロールで送ります。OpenCodex は Chat Completions のロールを受け取ったまま転送しますが、OpenAI 互換のアップストリームの中には `developer` を 400 で拒否するものがあります。`system` はすべてのアップストリームが受け付けます。
+Pi は `/v1/responses` と `compat.sessionAffinityFormat: "openai"` を使用して、安定したセッション識別子を送信します。`compat.supportsDeveloperRole: true` を使うと、推論モデルのシステムプロンプトは入力の先頭に `developer` ロールで配置され、GPT-6.2 がキャッシュから再利用できます。
 
 モデル ID はプロキシの正規セレクターであるため、ルーティングされたモデルは `provider/model` (`anthropic/claude-opus-5`) として表示され、ネイティブ OpenAI スラグはプレフィックスなし (`gpt-5.6-sol`) のままになります。 `name` サフィックス (`(anthropic)`、`(native)`、`(routed)`) により、異なるアップストリームの 2 つの同じ名前のモデルが Pi のピッカーで区別できるようになります。
 

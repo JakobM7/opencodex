@@ -937,17 +937,18 @@ export interface PiProviderBlock {
 }
 
 /**
- * The subset of Pi's per-provider `compat` block this export writes. Both keys are part of
+ * The subset of Pi's per-provider `compat` block this export writes. These keys are part of
  * Pi's own model-config schema; an unknown key there would empty the whole config, so nothing
  * outside this set is ever emitted.
  */
 export interface PiProviderCompat {
   sendSessionAffinityHeaders?: boolean;
+  sessionAffinityFormat?: "openai";
   supportsDeveloperRole?: boolean;
 }
 
 interface PiExportOptions {
-  sendSessionAffinityHeaders?: boolean;
+  compat?: PiProviderCompat;
   /**
    * Drop bare native OpenAI `gpt-*` rows when the serving proxy runs Codex Direct
    * (`codexAccountMode: direct`). Defaults to `true` because every client built by
@@ -960,16 +961,6 @@ interface PiExportOptions {
    * without that proof keeps its canonical key.
    */
   rawNestedModelIds?: boolean;
-  /**
-   * Tell Pi to send its system prompt as `system` rather than `developer` (#5664).
-   *
-   * Pi sends `developer` for reasoning models by default. On `/v1/chat/completions` the proxy
-   * forwards the caller's roles verbatim unless a destination has recorded
-   * `foldDeveloperRoleToSystem`, and many OpenAI-compatible upstreams reject `developer` with a
-   * 400. `system` is accepted by every destination behind this one provider block, so the export
-   * states it rather than leaving each user to hand-edit a block the next export rewrites.
-   */
-  foldDeveloperRole?: boolean;
   /** Provider dialect; omitted writes `PI_API_DIALECT`. */
   api?: "openai-completions" | "openai-responses";
 }
@@ -1170,36 +1161,36 @@ function buildPiClientConfig(ctx: ExportContext, options: PiExportOptions = {}):
     }
     models.push(entry);
   }
-  const compat: PiProviderCompat = {
-    ...(options.sendSessionAffinityHeaders ? { sendSessionAffinityHeaders: true } : {}),
-    ...(options.foldDeveloperRole ? { supportsDeveloperRole: false } : {}),
-  };
   return {
     providers: {
       [OPENCODE_PROVIDER_ID]: {
         baseUrl: ctx.baseUrl,
         api: options.api ?? PI_API_DIALECT,
         apiKey: LOOPBACK_API_KEY_PLACEHOLDER,
-        ...(Object.keys(compat).length > 0 ? { compat } : {}),
+        ...(options.compat ? { compat: { ...options.compat } } : {}),
         models,
       },
     },
   };
 }
 
-/**
- * Pi's export options, shared by `ocx export --client pi` and the managed contribution so the two
- * never drift apart at the first refresh. omo uses the same options: senpi documents both keys in
- * its models.json `compat` block (docs/models.md, docs/custom-provider.md).
- */
-const PI_EXPORT_OPTIONS: PiExportOptions = { sendSessionAffinityHeaders: true, foldDeveloperRole: true };
-const PI_NATIVE_SELECTOR_OPTIONS: PiExportOptions = { ...PI_EXPORT_OPTIONS, rawNestedModelIds: true, omitNativeInCodexDirect: true };
+// Pi keeps the system prompt for reasoning models in a leading developer item for cache reuse.
+const PI_RESPONSES_OPTIONS: PiExportOptions = {
+  api: "openai-responses",
+  compat: { sessionAffinityFormat: "openai", supportsDeveloperRole: true },
+  rawNestedModelIds: true,
+  omitNativeInCodexDirect: true,
+};
+// senpi and Gentle Shell use the Pi-format Chat compatibility settings.
+const PI_CHAT_COMPAT_OPTIONS: PiExportOptions = {
+  compat: { sendSessionAffinityHeaders: true, supportsDeveloperRole: false },
+};
 /**
  * Prime and Aside run the Pi runtime and read the same models.json, so they need Pi's developer-role
  * statement (#8864): without it they send their system prompt as `developer`, which DashScope and
- * Moonshot reject with a 400. Session affinity stays Pi's alone (eb8cc9ab73).
+ * Moonshot reject with a 400.
  */
-const PI_DEVELOPER_ROLE_OPTIONS: PiExportOptions = { foldDeveloperRole: true };
+const PI_DEVELOPER_ROLE_OPTIONS: PiExportOptions = { compat: { supportsDeveloperRole: false } };
 
 /** Do not let provider-controlled catalog text become an environment lookup. */
 function containsEnvInterpolation(value: string): boolean {
@@ -1407,7 +1398,7 @@ function buildOpencodeContribution(ctx: ExportContext): ManagedContribution {
 }
 
 function buildPiContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx, PI_NATIVE_SELECTOR_OPTIONS);
+  const doc = buildPiClientConfig(ctx, PI_RESPONSES_OPTIONS);
   return singleFragment("pi", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
@@ -1507,8 +1498,8 @@ function buildOmoContribution(ctx: ExportContext): ManagedContribution {
 
 function omoExportOptions(ctx: ExportContext): PiExportOptions {
   return ctx.config?.omoClientExport?.api === "openai-responses"
-    ? { ...PI_EXPORT_OPTIONS, api: "openai-responses" }
-    : PI_EXPORT_OPTIONS;
+    ? { ...PI_CHAT_COMPAT_OPTIONS, api: "openai-responses" }
+    : PI_CHAT_COMPAT_OPTIONS;
 }
 
 /** Cline's shared SDK store; command-local --config must be mirrored by the env override. */
@@ -1572,7 +1563,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => piConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Pi reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: ctx => buildPiClientConfig(ctx, PI_NATIVE_SELECTOR_OPTIONS),
+    build: ctx => buildPiClientConfig(ctx, PI_RESPONSES_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildPiContribution,
@@ -1825,11 +1816,11 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => gentleShellPaths(env).configPath,
     apiKeyEnv: "",
     exportHint: "Gentle Shell uses its persistent selected home; restart the shell to load the catalog. Link/shared homes use the Pi integration.",
-    build: ctx => buildPiClientConfig(ctx, PI_EXPORT_OPTIONS),
+    build: ctx => buildPiClientConfig(ctx, PI_CHAT_COMPAT_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: ctx => {
-      const doc = buildPiClientConfig(ctx, PI_EXPORT_OPTIONS);
+      const doc = buildPiClientConfig(ctx, PI_CHAT_COMPAT_OPTIONS);
       return singleFragment("gentle-shell", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
     },
     loopbackOnly: true,

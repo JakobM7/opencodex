@@ -137,7 +137,8 @@ describe("POST /api/client-integrations/pi/sync", () => {
     return response;
   }
   const piFile = () => join(home, ".pi", "agent", "models.json");
-  const writtenIds = () => (JSON.parse(readFileSync(piFile(), "utf8")) as PiGeneratedConfig).providers.opencodex!.models
+  const writtenProvider = () => (JSON.parse(readFileSync(piFile(), "utf8")) as PiGeneratedConfig).providers.opencodex!;
+  const writtenIds = () => writtenProvider().models
     .map(model => model.id).filter(id => id.startsWith("fixture/"));
 
   test("an unconnected Pi is left alone", async () => {
@@ -164,6 +165,10 @@ describe("POST /api/client-integrations/pi/sync", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, clientId: "pi", results: [{ client: "pi", ok: true, changed: true }] });
     expect(writtenIds().sort()).toEqual(["fixture/one", "fixture/two"]);
+    expect(writtenProvider()).toMatchObject({
+      api: "openai-responses",
+      compat: { sessionAffinityFormat: "openai", supportsDeveloperRole: true },
+    });
   });
 });
 

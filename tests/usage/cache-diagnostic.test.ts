@@ -3,6 +3,10 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureCodexAffinityDiagnostic } from "../../src/codex/affinity-debug";
+import { createAnthropicAdapter } from "../../src/adapters/anthropic";
+import { parseRequest } from "../../src/responses/parser";
+import { encodeReasoningEnvelope } from "../../src/responses/reasoning-envelope";
+import { withTestTranslatorBudget } from "../helpers/translator-budget";
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import { getDebugLogEntries, resetDebugLogBufferForTests } from "../../src/lib/debug-log-buffer";
 import { resetDebugSettingsForTests, setDebugSettings } from "../../src/lib/debug-settings";
@@ -693,6 +697,61 @@ describe("cache diagnostic", () => {
     expect(equal.prefix.inbound.messages.tags).toEqual(equal.prefix.outbound.messages.tags);
     expect(equal.prefix.firstDivergentBlock).toBeUndefined();
     expect(different.prefix.firstDivergentBlock).toEqual({ section: "messages", index: 0 });
+  });
+
+  test("translated Anthropic requests distinguish moving markers from changed conversation content", async () => {
+    const headers = new Headers({ session_id: "fixture-anthropic-session" });
+    const adapter = withTestTranslatorBudget(createAnthropicAdapter({
+      adapter: "anthropic", authMode: "key", baseUrl: "https://api.anthropic.com", apiKey: "fixture-key",
+    }, "long"));
+    const privateText = "fixture-private-history";
+    const privateSignature = "YW50aHJvcGljLWZpeHR1cmUtc2ln";
+    const original = [{ role: "user", content: privateText }];
+    const toolRound = (id: string) => [
+      { type: "reasoning", summary: [], encrypted_content: encodeReasoningEnvelope({ sig: privateSignature }) },
+      { type: "function_call", call_id: id, name: "read_file", arguments: "{}" },
+      { type: "function_call_output", call_id: id, output: "fixture tool result" },
+    ];
+    const base = { model: "claude-opus-5-5", stream: true, reasoning: { effort: "medium", summary: "auto" },
+      instructions: "fixture-system", tools: [{ type: "function", name: "read_file", parameters: { type: "object" } }] };
+    const send = async (input: unknown[], effort = "medium") => {
+      const body = { ...base, input, reasoning: { ...base.reasoning, effort } };
+      const draft = observeInbound(body, headers, "caller", TEST_PRINCIPAL);
+      const built = await adapter.buildRequest(parseRequest(body), { headers });
+      appendFinalCacheDiagnostic({ requestId: `anthropic-${recordsIfPresent()}`, protocol: "responses",
+        provider: "anthropic", model: base.model, cacheProvenance: "unknown", draft });
+      return JSON.parse(built.body);
+    };
+    process.env.OPENCODEX_CACHE_DEBUG = "1";
+    const firstBody = await send(original);
+    const second = [...original, ...toolRound("fixture-call-one")];
+    await send(second);
+    const third = [...second, ...toolRound("fixture-call-two")];
+    await send(third);
+    await send([{ role: "user", content: "changed" }, ...third.slice(1)]);
+    await send([{ role: "user", content: "changed" }, ...third.slice(1)], "high");
+    const [first, next, grown, changed, settings] = records();
+    expect(first.anthropic).toMatchObject({ automatic: true, breakpoints: expect.any(Array) });
+    expect(next.continuation).toMatchObject({
+      outbound: { status: "different", section: "messages", index: 0 },
+      anthropicContent: { status: "append-only", section: "messages", index: 1 }, anthropicSettings: "equal",
+    });
+    expect(grown.continuation).toMatchObject({
+      anthropicContent: { status: "append-only", section: "messages", index: 3 }, anthropicSettings: "equal",
+    });
+    expect(grown.anthropic).toMatchObject({ breakpoints: expect.arrayContaining([
+      { section: "messages", index: 2, block: 0, ttl: "1h" },
+    ]) });
+    expect(changed.continuation).toMatchObject({ anthropicContent: { status: "different", section: "messages", index: 0 } });
+    expect(settings.continuation).toMatchObject({ anthropicContent: { status: "equal" }, anthropicSettings: "changed" });
+    const log = readFileSync(cacheDiagnosticPath(), "utf8");
+    for (const secret of [privateText, privateSignature, "fixture tool result", "fixture-system", "fixture-key", "read_file"]) {
+      expect(log).not.toContain(secret);
+    }
+    process.env.OPENCODEX_CACHE_DEBUG = "0";
+    const off = await send(original);
+    expect(off).toEqual(firstBody);
+    expect(records()).toHaveLength(5);
   });
 
   test("a rebuilt request body stays bound to the same draft through an alias", () => {

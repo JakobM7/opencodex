@@ -8,6 +8,7 @@ import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers
 import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
 import { reportResponseServedModel } from "../lib/response-served-model";
+import { observeOutbound } from "../usage/cache-diagnostic";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -1365,6 +1366,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           fastSpeed?.value ?? null,
         ),
       };
+      observeOutbound(parsed._rawBody, body, headers, "proxy-synthesized", "anthropic");
       captureAnthropicRejectionPayloads(request, body, incoming?.translatorBudget);
       if (advisorCredential) hostedAdvisorCredentials.set(request, advisorCredential);
       return request;

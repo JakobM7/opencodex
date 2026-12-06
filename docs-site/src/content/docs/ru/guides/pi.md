@@ -26,11 +26,11 @@ ocx export --client pi
   "providers": {
     "opencodex": {
       "baseUrl": "http://127.0.0.1:10100/v1",
-      "api": "openai-completions",
+      "api": "openai-responses",
       "apiKey": "opencodex-loopback",
       "compat": {
-        "sendSessionAffinityHeaders": true,
-        "supportsDeveloperRole": false
+        "sessionAffinityFormat": "openai",
+        "supportsDeveloperRole": true
       },
       "models": [
         {
@@ -46,9 +46,7 @@ ocx export --client pi
 }
 ```
 
-В создаваемой конфигурации Pi включён `compat.sendSessionAffinityHeaders`. Сохраняйте этот флаг при объединении или ручном редактировании провайдера: Pi передаёт стабильный идентификатор сессии, из которого OpenCodex формирует affinity для канонического OpenCode Go. При `cacheRetention: none` Pi может не передавать идентификатор.
-
-Создаваемая конфигурация Pi также задаёт `compat.supportsDeveloperRole` равным `false`, поэтому Pi отправляет системный промпт с ролью `system`, а не `developer`. OpenCodex передаёт роли Chat Completions без изменений, а часть OpenAI-совместимых провайдеров отклоняет `developer` с ошибкой 400; роль `system` принимают все.
+Pi использует `/v1/responses` и `compat.sessionAffinityFormat: "openai"` для передачи стабильного идентификатора сессии. С `compat.supportsDeveloperRole: true` системный промпт моделей рассуждения передаётся первым элементом с ролью `developer`, чтобы GPT-6.2 мог повторно использовать его из кэша.
 
 Id моделей — это канонические селекторы прокси, поэтому маршрутизируемые модели появляются как
 `provider/model` (`anthropic/claude-opus-5`), а нативные slug OpenAI остаются без префикса

@@ -344,9 +344,9 @@ conversation identity in `metadata.user_id` supplies the fallback. This fallback
 applied to the final Go destination, including random combo selections and fallback
 attempts, rather than the preliminary route. Shared system-prompt cache keys do
 not identify conversations, and Go-specific identity is not sent to non-Go targets.
-Generated Pi provider configurations enable `compat.sendSessionAffinityHeaders`
-so Pi sends its per-session identity to the proxy. Existing manually managed Pi
-configurations can set this option on their `opencodex` provider as well.
+Generated Pi providers use Responses with `compat.sessionAffinityFormat: "openai"`
+so Pi sends its per-session identity to the proxy. Manually managed Pi providers
+can use the same setting with Responses.
 Pi can omit session affinity when `cacheRetention` is `none`; enable cache retention
 when a stable upstream session is required.
 

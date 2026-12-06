@@ -46,7 +46,7 @@ describe("omo client config", () => {
     expect(document.providers[OPENCODE_PROVIDER_ID]!.api).toBe("openai-responses");
     expect(document.providers[OPENCODE_PROVIDER_ID]!.compat).toEqual({ sendSessionAffinityHeaders: true, supportsDeveloperRole: false });
     expect(buildClientContribution("omo", optedIn).fragments[0]!.value).toEqual(document.providers[OPENCODE_PROVIDER_ID]);
-    expect((buildClientConfig("pi", optedIn) as PiGeneratedConfig).providers[OPENCODE_PROVIDER_ID]!.api).toBe("openai-completions");
+    expect(buildClientConfig("pi", optedIn)).toEqual(buildClientConfig("pi", context()));
   });
 
   test("an unknown omo dialect is dropped by the config schema, leaving the default", () => {
@@ -65,13 +65,12 @@ describe("omo client config", () => {
    * its default, because nobody has verified that their engines read it. omo's
    * engine WAS verified: senpi's compiled validator accepts `compat` with
    * `sendSessionAffinityHeaders`, and senpi documents `supportsDeveloperRole`
-   * in the same block (#5664), so omo opts in and the generated provider is
-   * byte-identical to Pi's.
+   * in the same block (#5664), so omo opts in to both compatibility settings.
    */
-  test("is Pi's document including the session-affinity opt-in", () => {
+  test("shares Pi's model contract with senpi's session-affinity opt-in", () => {
     const omo = buildClientConfig("omo", context()) as PiGeneratedConfig;
     const pi = buildClientConfig("pi", context()) as PiGeneratedConfig;
-    expect(omo).toEqual(pi);
+    expect(omo.providers[OPENCODE_PROVIDER_ID]!.models).toEqual(pi.providers[OPENCODE_PROVIDER_ID]!.models);
     expect(omo.providers[OPENCODE_PROVIDER_ID]!.compat).toEqual({ sendSessionAffinityHeaders: true, supportsDeveloperRole: false });
   });
 

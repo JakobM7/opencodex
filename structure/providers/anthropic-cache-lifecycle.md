@@ -1,5 +1,10 @@
 # Anthropic image-context recovery
 
+Translated Messages requests also participate in the optional, content-free
+[cache diagnostics](../dashboard-and-usage.md). `src/adapters/anthropic.ts`
+observes the built request after cache-marker placement and per-message effort
+processing. The diagnostic does not modify the body or send any extra requests.
+
 The provider-level `anthropicImageContextRecovery` flag is off by default.
 Disabled or omitted, it preserves the existing normalization, image guard,
 and tighter-image 413 retry. Ordinary Codex compaction follows the

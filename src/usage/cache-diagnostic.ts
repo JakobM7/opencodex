@@ -24,6 +24,12 @@ export interface PrefixFingerprint {
   messages: TaggedSequence;
   unsupported?: true;
 }
+interface AnthropicCacheObservation {
+  contentPrefix: PrefixFingerprint;
+  automatic: boolean;
+  breakpoints: Array<{ section: "tools" | "system" | "messages"; index: number; block?: number; ttl: "1h" | "5m" | "unknown" }>;
+  settingsTag: string;
+}
 type PrefixSection = "instructions" | "tools" | "messages";
 export type PrefixComparison =
   | { status: "first" | "equal" }
@@ -38,6 +44,7 @@ export interface CacheDiagnosticDraft {
     outboundHeaders?: SessionHeaders;
   };
   prefix?: { inbound?: PrefixFingerprint; outbound?: PrefixFingerprint };
+  anthropic?: AnthropicCacheObservation;
   /** The shared Pool key derivation's result, not a binding lookup or selection decision. */
   accountAffinity?: { inbound?: TaggedPresence; outbound?: TaggedPresence };
 }
@@ -70,6 +77,7 @@ interface PreviousObservation {
   prefix?: CacheDiagnosticDraft["prefix"];
   promptCacheKey?: CacheDiagnosticDraft["promptCacheKey"];
   account: TaggedPresence;
+  anthropic?: AnthropicCacheObservation;
 }
 // Finalization order, process-local only. Keys include the diagnostic destination so changing
 // OPENCODEX_HOME cannot join histories. Neither keys nor values retain raw session/account data.
@@ -198,6 +206,37 @@ export function prefixFingerprint(body: unknown): PrefixFingerprint {
   };
 }
 
+/** Compare Anthropic content independently of moving cache markers. Retain the raw
+ * wire projection separately: this is a diagnostic normalization, not a cache hash. */
+function anthropicCacheObservation(body: Record<string, unknown>): AnthropicCacheObservation {
+  const breakpoints: AnthropicCacheObservation["breakpoints"] = [];
+  const clean = (block: unknown, section: "tools" | "system" | "messages", index: number, position?: number): unknown => {
+    if (!block || typeof block !== "object" || Array.isArray(block)) return block;
+    const { cache_control, ...content } = block as Record<string, unknown>;
+    if (cache_control && typeof cache_control === "object" && breakpoints.length < MAX_BLOCKS) {
+      const ttl = (cache_control as { ttl?: unknown }).ttl;
+      breakpoints.push({ section, index, ...(position !== undefined ? { block: position } : {}),
+        ttl: ttl === "1h" ? "1h" : ttl === undefined || ttl === "5m" ? "5m" : "unknown" });
+    }
+    return content;
+  };
+  const tools = Array.isArray(body.tools) ? body.tools.map((block, index) => clean(block, "tools", index)) : body.tools;
+  const system = Array.isArray(body.system) ? body.system.map((block, index) => clean(block, "system", index)) : body.system;
+  const messages = Array.isArray(body.messages) ? body.messages.map((message, index) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+    const row = message as Record<string, unknown>;
+    const blocks = typeof row.content === "string" ? [{ type: "text", text: row.content }] : row.content;
+    return { ...row, content: Array.isArray(blocks) ? blocks.map((block, position) => clean(block, "messages", index, position)) : blocks };
+  }) : body.messages;
+  return {
+    contentPrefix: prefixFingerprint({ ...body, tools, system, messages }),
+    automatic: body.cache_control != null,
+    breakpoints,
+    settingsTag: tag("cache-debug:anthropic-settings", canonicalJson({ model: body.model, thinking: body.thinking,
+      output_config: body.output_config, tool_choice: body.tool_choice, speed: body.speed, cache_control: body.cache_control })),
+  };
+}
+
 function comparePrefixes(before?: PrefixFingerprint, after?: PrefixFingerprint): PrefixComparison {
   if (!before || !after) return { status: "uncomparable", reason: "missing-observation" };
   if (before.unsupported || after.unsupported) return { status: "uncomparable", reason: "unsupported-shape" };
@@ -254,11 +293,19 @@ function continuation(facts: CacheDiagnosticFinalFacts, draft: CacheDiagnosticDr
     outbound: compare("outbound"),
     promptCacheKey: { inbound: presence("inbound"), outbound: presence("outbound") },
     account: !key ? "uncomparable" : !previous ? "first" : comparePresence(previous.account, account),
+    ...(draft.anthropic ? {
+      anthropicContent: !identity?.length ? { status: "uncomparable", reason: "missing-session" }
+        : !key ? { status: "uncomparable", reason: "missing-observation" }
+        : !previous ? { status: "first" }
+        : comparePrefixes(previous.anthropic?.contentPrefix, draft.anthropic.contentPrefix),
+      anthropicSettings: !key ? "uncomparable" : !previous ? "first" : !previous.anthropic ? "uncomparable"
+        : previous.anthropic.settingsTag === draft.anthropic.settingsTag ? "equal" : "changed",
+    } : {}),
   };
   if (key) {
     previousObservations.delete(key);
     previousObservations.set(key, {
-      prefix: { ...draft.prefix }, promptCacheKey: { ...draft.promptCacheKey }, account,
+      prefix: { ...draft.prefix }, promptCacheKey: { ...draft.promptCacheKey }, account, anthropic: draft.anthropic,
     });
     while (previousObservations.size > MAX_DRAFTS) previousObservations.delete(previousObservations.keys().next().value!);
   }
@@ -320,6 +367,7 @@ export function observeOutbound(
   outboundBody: unknown,
   headers: HeadersInit,
   source: PromptCacheKeySource = "proxy-synthesized",
+  format?: "anthropic",
 ): void {
   if (!isCacheDiagnosticEnabled()) return;
   try {
@@ -337,6 +385,7 @@ export function observeOutbound(
     const outboundHeaders = sessionHeaders(headers);
     Object.assign(draft.session ??= {}, { outboundHeader: sessionPresence(outboundHeaders), outboundHeaders });
     (draft.prefix ??= {}).outbound = prefixFingerprint(outboundBody);
+    draft.anthropic = format === "anthropic" ? anthropicCacheObservation(record) : undefined;
     (draft.accountAffinity ??= {}).outbound = accountAffinityKey(headers);
   } catch {
     /* diagnostics must never affect request handling */
@@ -406,6 +455,7 @@ export function appendFinalCacheDiagnostic(facts: CacheDiagnosticFinalFacts): vo
         ...(comparison.status === "different" || comparison.status === "append-only"
           ? { firstDivergentBlock: { section: comparison.section, index: comparison.index } } : {}),
       },
+      ...(draft.anthropic ? { anthropic: draft.anthropic } : {}),
       continuation: continuation(facts, draft, account),
       route: {
         provider: facts.provider,

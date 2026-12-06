@@ -11,8 +11,12 @@ keeps `PI_API_DIALECT` (`openai-completions`), so a bad value never fails the co
 top-level `omoClientExport` field in `src/config/schema/config-schema.ts` adds the outer fallback: a
 malformed block (not an object) is dropped as a whole with `.optional().catch(undefined)`.
 
-The dialect setting is omo-only. Pi, Gentle Shell and the other Pi-format clients keep the default
-Chat dialect; Pi also preserves [nested model selectors](export-model-names.md#scope-and-policy).
+The dialect setting is omo-only. Pi's export and managed refresh use Responses with
+`compat.sessionAffinityFormat: "openai"` and `compat.supportsDeveloperRole: true`. Pi can keep the
+system prompt for a reasoning model in a leading `developer` item, where canonical GPT-6.2 can
+reuse it as part of the cached input prefix. Pi also preserves
+[nested model selectors](export-model-names.md#scope-and-policy). The shared serializer defaults
+to Chat for Gentle Shell and the other Pi-format clients.
 
 ## Export and refresh
 

@@ -1074,6 +1074,11 @@ debug keys, created at process start and never persisted, so tags compare only w
   Only message-tail growth is append-only. Top-level instructions and system content precede tools;
   input/message rows, including system/developer updates, stay in their original order. Missing
   observations and unsupported shapes are uncomparable, never assumed equal to an empty prefix.
+- On translated Anthropic requests, `anthropic.breakpoints` reports explicit cache marker positions
+  and TTLs, and `anthropic.automatic` reports whether automatic caching is enabled.
+  `continuation.anthropicContent` compares message content independently of marker movement and
+  string-versus-block text representation. `continuation.anthropicSettings` compares selected
+  cache-relevant settings. These are local diagnostic projections, not upstream cache keys.
 - Each section retains at most 128 tags. An unobserved common tail reports `truncated`, not equality
   or an exact first divergence. At most 512 recent correlation histories are retained in memory;
   an evicted history is `first` on its next observation.

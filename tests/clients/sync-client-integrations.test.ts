@@ -767,7 +767,12 @@ describe("owned Pi/Aside catalogs follow filtered model selections", () => {
     for (const client of clients) {
       expect(document(client)).toMatchObject({ theme: "dark", providers: { personal: sibling } });
       expect(document(client).providers.opencodex).toMatchObject({
-        baseUrl: "http://127.0.0.1:10100/v1", api: "openai-completions", apiKey: "opencodex-loopback",
+        baseUrl: "http://127.0.0.1:10100/v1",
+        api: client === "pi" ? "openai-responses" : "openai-completions",
+        apiKey: "opencodex-loopback",
+        compat: client === "pi"
+          ? { sessionAffinityFormat: "openai", supportsDeveloperRole: true }
+          : { supportsDeveloperRole: false },
       });
       expect(document(client).providers.opencodex?.models.map(model => model.id)).toEqual(["mock/visible"]);
       expect(store.listOperations(client).map(row => row.kind)).toEqual(["refresh", "apply"]);
