@@ -8,8 +8,9 @@
  *   (0o600 in 0o700 dir) so enabling capture on the dashboard persists across restarts
  *   without touching `config.json`.
  * - Captured sessions live in memory and (when `persistToDisk` is enabled) under
- *   `OPENCODEX_HOME/session-inspector/sessions/<sessionId>.json` (0o600), bounded by
- *   `maxSessions`, `maxTurnsPerSession`, and `maxDiskMb`.
+ *   `OPENCODEX_HOME/session-inspector/sessions/<sessionId>.json.gz` (0o600), stored as
+ *   content-deduplicated gzipped envelopes bounded by `maxSessions`, `maxTurnsPerSession`,
+ *   and `maxDiskMb`. Legacy uncompressed `.json` files are migrated automatically on load.
  */
 import { createHash } from "node:crypto";
 import {
@@ -34,6 +35,9 @@ import {
   type CapturedTurn,
   type CapturedTurnSummary,
   type CapturedTurnUsage,
+  type PromptBlock,
+  type PromptSectionHeading,
+  type PromptToolDefinition,
   type SessionDetailResponse,
   type SessionInspectorSettings,
   type SessionInspectorSettingsState,
@@ -45,7 +49,36 @@ const SESSION_INSPECTOR_ENV = "OPENCODEX_SESSION_INSPECTOR";
 const ACTIVE_WINDOW_MS = 5 * 60 * 1000;
 const FALLBACK_SESSION_WINDOW_MS = 30 * 60 * 1000;
 const MAX_RAW_BODY_JSON_CHARS = 512 * 1024;
+const MAX_RAW_BODY_TURNS_PER_SESSION = 3;
+const DISK_PRESSURE_MIN_TURNS_PER_SESSION = 20;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+
+interface PersistedHeading extends Omit<PromptSectionHeading, "id"> {
+  /** Omitted when equal to `${block.id}-h-${index}` so shifted blocks still deduplicate. */
+  id?: string;
+}
+
+interface DeduplicatedBlockBlob {
+  text?: string;
+  tools?: PromptToolDefinition[];
+  rawData?: unknown;
+  headings?: PersistedHeading[];
+}
+
+type CompactPromptBlock = Omit<PromptBlock, "text" | "tools" | "rawData" | "headings"> & {
+  blobKey?: string;
+};
+
+type CompactCapturedTurn = Omit<CapturedTurn, "blocks" | "responseBlocks"> & {
+  blocks: CompactPromptBlock[];
+  responseBlocks?: CompactPromptBlock[];
+};
+
+interface PersistedSessionV2 {
+  format: 2;
+  session: Omit<StoredSession, "turns"> & { turns: CompactCapturedTurn[] };
+  blobs: Record<string, DeduplicatedBlockBlob>;
+}
 
 interface StoredSession {
   id: string;
@@ -83,9 +116,16 @@ function sessionsDir(): string {
   return join(inspectorDir(), "sessions");
 }
 
-function safeSessionFilename(id: string): string {
-  const safe = SAFE_ID_RE.test(id) ? id : createHash("sha256").update(id).digest("hex").slice(0, 32);
-  return `${safe}.json`;
+function safeSessionStem(id: string): string {
+  return SAFE_ID_RE.test(id) ? id : createHash("sha256").update(id).digest("hex").slice(0, 32);
+}
+
+function sessionGzPath(id: string): string {
+  return join(sessionsDir(), `${safeSessionStem(id)}.json.gz`);
+}
+
+function legacySessionJsonPath(id: string): string {
+  return join(sessionsDir(), `${safeSessionStem(id)}.json`);
 }
 
 function ensureDirs(): void {
@@ -107,6 +147,150 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
   try { chmodSync(filePath, 0o600); } catch { /* best-effort */ }
 }
 
+function atomicWriteGzipJson(filePath: string, payload: unknown): void {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const compressed = Bun.gzipSync(Buffer.from(JSON.stringify(payload), "utf8"));
+  writeFileSync(tmpPath, compressed, { mode: 0o600 });
+  try { chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
+  renameSync(tmpPath, filePath);
+  try { chmodSync(filePath, 0o600); } catch { /* best-effort */ }
+}
+
+/**
+ * Deduplicate repeated block payloads (`text`, `tools`, `rawData`, `headings`) across all turns
+ * of a session so an N-turn conversation persists O(N) unique content instead of O(N^2) copies.
+ */
+function serializeSessionV2(session: StoredSession): PersistedSessionV2 {
+  const blobs: Record<string, DeduplicatedBlockBlob> = {};
+  const textOnlyKey = new Map<string, string>();
+  const keyByJson = new Map<string, string>();
+  let nextBlobId = 0;
+
+  const allocKey = (blob: DeduplicatedBlockBlob): string => {
+    const key = `b${nextBlobId++}`;
+    blobs[key] = blob;
+    return key;
+  };
+
+  const compactBlock = (block: PromptBlock): CompactPromptBlock => {
+    const { text, tools, rawData, headings, ...rest } = block;
+    const hasHeadings = Array.isArray(headings) && headings.length > 0;
+    if (text === undefined && tools === undefined && rawData === undefined && !hasHeadings) {
+      return rest;
+    }
+    if (text !== undefined && tools === undefined && rawData === undefined && !hasHeadings) {
+      let key = textOnlyKey.get(text);
+      if (!key) {
+        key = allocKey({ text });
+        textOnlyKey.set(text, key);
+      }
+      return { ...rest, blobKey: key };
+    }
+    const normHeadings: PersistedHeading[] | undefined = hasHeadings
+      ? headings.map((h, idx) => {
+        if (h.id === `${block.id}-h-${idx}`) {
+          const { id: _omitted, ...hRest } = h;
+          return hRest;
+        }
+        return h;
+      })
+      : undefined;
+    const blob: DeduplicatedBlockBlob = {
+      ...(text !== undefined ? { text } : {}),
+      ...(tools !== undefined ? { tools } : {}),
+      ...(rawData !== undefined ? { rawData } : {}),
+      ...(normHeadings ? { headings: normHeadings } : {}),
+    };
+    const jsonKey = JSON.stringify(blob);
+    let key = keyByJson.get(jsonKey);
+    if (!key) {
+      key = allocKey(blob);
+      keyByJson.set(jsonKey, key);
+    }
+    return { ...rest, blobKey: key };
+  };
+
+  const compactTurns: CompactCapturedTurn[] = session.turns.map(turn => {
+    const { blocks, responseBlocks, ...turnRest } = turn;
+    return {
+      ...turnRest,
+      blocks: blocks.map(compactBlock),
+      ...(responseBlocks ? { responseBlocks: responseBlocks.map(compactBlock) } : {}),
+    };
+  });
+
+  const { turns: _turns, ...sessionRest } = session;
+  return {
+    format: 2,
+    session: { ...sessionRest, turns: compactTurns },
+    blobs,
+  };
+}
+
+function hydratePersistedBlock(
+  compact: CompactPromptBlock,
+  blobs: Record<string, DeduplicatedBlockBlob>,
+): PromptBlock {
+  const { blobKey, ...rest } = compact;
+  const blob = blobKey ? blobs[blobKey] : undefined;
+  if (!blob) return rest as PromptBlock;
+  const headings: PromptSectionHeading[] | undefined = blob.headings?.length
+    ? blob.headings.map((h, idx) => ({
+      ...h,
+      id: h.id ?? `${rest.id}-h-${idx}`,
+    }))
+    : undefined;
+  return {
+    ...rest,
+    ...(blob.text !== undefined ? { text: blob.text } : {}),
+    ...(blob.tools !== undefined ? { tools: blob.tools } : {}),
+    ...(blob.rawData !== undefined ? { rawData: blob.rawData } : {}),
+    ...(headings ? { headings } : {}),
+  } as PromptBlock;
+}
+
+function deserializeSession(parsed: unknown): StoredSession | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.format === 2 && rec.session && typeof rec.session === "object" && rec.blobs && typeof rec.blobs === "object") {
+    const envelope = parsed as PersistedSessionV2;
+    const sess = envelope.session;
+    if (typeof sess.id !== "string" || !Array.isArray(sess.turns)) return null;
+    const blobs = envelope.blobs;
+    const turns: CapturedTurn[] = sess.turns.map(t => ({
+      ...t,
+      inFlight: false,
+      blocks: Array.isArray(t.blocks) ? t.blocks.map(b => hydratePersistedBlock(b, blobs)) : [],
+      ...(Array.isArray(t.responseBlocks)
+        ? { responseBlocks: t.responseBlocks.map(b => hydratePersistedBlock(b, blobs)) }
+        : {}),
+    }));
+    return { ...sess, turns };
+  }
+  const legacy = parsed as StoredSession;
+  if (typeof legacy.id === "string" && Array.isArray(legacy.turns)) {
+    for (const turn of legacy.turns) {
+      if (turn.inFlight) turn.inFlight = false;
+    }
+    return legacy;
+  }
+  return null;
+}
+
+function trimSessionRawBodies(session: StoredSession, keepLatestCount: number): boolean {
+  let changed = false;
+  const cutoff = Math.max(0, session.turns.length - Math.max(0, keepLatestCount));
+  for (let i = 0; i < cutoff; i++) {
+    const turn = session.turns[i]!;
+    if (turn.rawBodyJson !== undefined || turn.rawBodyTruncated !== undefined) {
+      delete turn.rawBodyJson;
+      delete turn.rawBodyTruncated;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.round(value)));
@@ -120,9 +304,9 @@ export function normalizeSessionInspectorSettings(
   return {
     enabled: typeof rec.enabled === "boolean" ? rec.enabled : base.enabled,
     persistToDisk: typeof rec.persistToDisk === "boolean" ? rec.persistToDisk : base.persistToDisk,
-    maxSessions: clampInt(rec.maxSessions, base.maxSessions, 5, 200),
-    maxTurnsPerSession: clampInt(rec.maxTurnsPerSession, base.maxTurnsPerSession, 10, 500),
-    maxDiskMb: clampInt(rec.maxDiskMb, base.maxDiskMb, 4, 512),
+    maxSessions: clampInt(rec.maxSessions, base.maxSessions, 5, 500),
+    maxTurnsPerSession: clampInt(rec.maxTurnsPerSession, base.maxTurnsPerSession, 10, 1000),
+    maxDiskMb: clampInt(rec.maxDiskMb, base.maxDiskMb, 4, 4096),
     redactSecrets: typeof rec.redactSecrets === "boolean" ? rec.redactSecrets : base.redactSecrets,
   };
 }
@@ -133,6 +317,7 @@ function loadFromDiskIfNeeded(): void {
   loadedConfigDir = currentDir;
   sessions.clear();
   pendingByRequestId.clear();
+  turnSessionIndex.clear();
   fallbackSessionIndex.clear();
   cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 
@@ -149,19 +334,41 @@ function loadFromDiskIfNeeded(): void {
   try {
     const dir = sessionsDir();
     if (existsSync(dir)) {
-      for (const file of readdirSync(dir)) {
-        if (!file.endsWith(".json")) continue;
+      const entries = readdirSync(dir);
+      const gzFiles = entries.filter(f => f.endsWith(".json.gz"));
+      const legacyFiles = entries.filter(f => f.endsWith(".json"));
+
+      for (const file of gzFiles) {
         try {
-          const parsed = JSON.parse(readFileSync(join(dir, file), "utf8")) as StoredSession;
-          if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.turns)) {
-            // Any turn persisted from a prior process cannot still be in-flight.
-            for (const turn of parsed.turns) {
-              if (turn.inFlight) turn.inFlight = false;
+          const rawBytes = readFileSync(join(dir, file));
+          const jsonText = Buffer.from(Bun.gunzipSync(rawBytes)).toString("utf8");
+          const session = deserializeSession(JSON.parse(jsonText));
+          if (session) sessions.set(session.id, session);
+        } catch {
+          /* ignore corrupt gzip session file */
+        }
+      }
+
+      for (const file of legacyFiles) {
+        const legacyPath = join(dir, file);
+        try {
+          const session = deserializeSession(JSON.parse(readFileSync(legacyPath, "utf8")));
+          if (!session) continue;
+          if (sessions.has(session.id)) {
+            // Already migrated to .json.gz in an earlier run; clean up stale legacy file.
+            try { unlinkSync(legacyPath); } catch { /* ignore */ }
+            continue;
+          }
+          trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION);
+          sessions.set(session.id, session);
+          if (cachedSettings.persistToDisk) {
+            persistSession(session);
+            if (existsSync(sessionGzPath(session.id))) {
+              try { unlinkSync(legacyPath); } catch { /* ignore */ }
             }
-            sessions.set(parsed.id, parsed);
           }
         } catch {
-          /* ignore corrupt session file */
+          /* ignore corrupt legacy session file */
         }
       }
     }
@@ -184,13 +391,21 @@ export function getSessionInspectorSettings(): SessionInspectorSettings {
   return { ...cachedSettings };
 }
 
+function measureSessionDiskBytes(sessionId: string): number {
+  let size = 0;
+  for (const file of [sessionGzPath(sessionId), legacySessionJsonPath(sessionId)]) {
+    try { if (existsSync(file)) size += statSync(file).size; } catch { /* ignore */ }
+  }
+  return size;
+}
+
 function measureStorageBytes(): number {
   let total = 0;
   try {
     const dir = sessionsDir();
     if (!existsSync(dir)) return 0;
     for (const file of readdirSync(dir)) {
-      if (!file.endsWith(".json")) continue;
+      if (!file.endsWith(".json.gz") && !file.endsWith(".json")) continue;
       try { total += statSync(join(dir, file)).size; } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
@@ -228,17 +443,23 @@ export function updateSessionInspectorSettings(patch: Partial<SessionInspectorSe
 }
 
 function removeSessionDiskFile(sessionId: string): void {
-  try {
-    const file = join(sessionsDir(), safeSessionFilename(sessionId));
-    if (existsSync(file)) unlinkSync(file);
-  } catch { /* ignore */ }
+  for (const file of [sessionGzPath(sessionId), legacySessionJsonPath(sessionId)]) {
+    try {
+      if (existsSync(file)) unlinkSync(file);
+    } catch { /* ignore */ }
+  }
 }
 
 function persistSession(session: StoredSession): void {
   if (!cachedSettings.persistToDisk) return;
   try {
     ensureDirs();
-    atomicWriteJson(join(sessionsDir(), safeSessionFilename(session.id)), session);
+    const gzPath = sessionGzPath(session.id);
+    atomicWriteGzipJson(gzPath, serializeSessionV2(session));
+    const legacyPath = legacySessionJsonPath(session.id);
+    if (existsSync(legacyPath)) {
+      try { unlinkSync(legacyPath); } catch { /* ignore */ }
+    }
   } catch {
     /* persistence must never break request path */
   }
@@ -246,28 +467,72 @@ function persistSession(session: StoredSession): void {
 
 function enforceRetention(): void {
   const ordered = [...sessions.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-  // Trim turns per session
+  // Tier 1: enforce maxTurnsPerSession and keep rawBodyJson only on the latest few turns.
   for (const session of ordered) {
+    let dirty = false;
     if (session.turns.length > cachedSettings.maxTurnsPerSession) {
       session.turns = session.turns.slice(-cachedSettings.maxTurnsPerSession);
-      persistSession(session);
+      dirty = true;
     }
+    if (trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION)) {
+      dirty = true;
+    }
+    if (dirty) persistSession(session);
   }
-  // Evict sessions beyond maxSessions
+
+  // Tier 2: enforce maxSessions (preferring to evict non-inFlight oldest sessions first).
   while (ordered.length > cachedSettings.maxSessions) {
-    const evicted = ordered.pop()!;
+    let evictIdx = ordered.length - 1;
+    while (evictIdx > 0 && ordered[evictIdx]!.turns.some(t => t.inFlight)) {
+      evictIdx--;
+    }
+    const [evicted] = ordered.splice(evictIdx, 1);
+    if (!evicted) break;
     sessions.delete(evicted.id);
     removeSessionDiskFile(evicted.id);
   }
-  // Evict oldest sessions if disk usage exceeds maxDiskMb
+
+  // Tier 3: enforce maxDiskMb progressively — compact rawBodyJson and trim oversized sessions
+  // before ever deleting whole sessions.
   if (cachedSettings.persistToDisk) {
     const maxBytes = cachedSettings.maxDiskMb * 1024 * 1024;
     let totalBytes = measureStorageBytes();
+
+    // 3a: strip remaining rawBodyJson from oldest sessions first and re-persist.
+    if (totalBytes > maxBytes) {
+      for (let i = ordered.length - 1; i >= 0 && totalBytes > maxBytes; i--) {
+        const session = ordered[i]!;
+        if (!trimSessionRawBodies(session, 0)) continue;
+        const before = measureSessionDiskBytes(session.id);
+        persistSession(session);
+        const after = measureSessionDiskBytes(session.id);
+        totalBytes = Math.max(0, totalBytes - Math.max(0, before - after));
+      }
+    }
+
+    // 3b: trim oldest turns on oversized sessions (> 20 turns) before deleting whole sessions.
+    if (totalBytes > maxBytes) {
+      for (let i = ordered.length - 1; i >= 0 && totalBytes > maxBytes; i--) {
+        const session = ordered[i]!;
+        if (session.turns.length <= DISK_PRESSURE_MIN_TURNS_PER_SESSION) continue;
+        const keep = Math.max(DISK_PRESSURE_MIN_TURNS_PER_SESSION, Math.floor(session.turns.length / 2));
+        session.turns = session.turns.slice(-keep);
+        const before = measureSessionDiskBytes(session.id);
+        persistSession(session);
+        const after = measureSessionDiskBytes(session.id);
+        totalBytes = Math.max(0, totalBytes - Math.max(0, before - after));
+      }
+    }
+
+    // 3c: last resort — evict oldest non-inFlight sessions until within maxDiskMb.
     while (totalBytes > maxBytes && ordered.length > 1) {
-      const evicted = ordered.pop()!;
-      const file = join(sessionsDir(), safeSessionFilename(evicted.id));
-      let size = 0;
-      try { if (existsSync(file)) size = statSync(file).size; } catch { /* ignore */ }
+      let evictIdx = ordered.length - 1;
+      while (evictIdx > 0 && ordered[evictIdx]!.turns.some(t => t.inFlight)) {
+        evictIdx--;
+      }
+      const [evicted] = ordered.splice(evictIdx, 1);
+      if (!evicted) break;
+      const size = measureSessionDiskBytes(evicted.id);
       sessions.delete(evicted.id);
       removeSessionDiskFile(evicted.id);
       totalBytes = Math.max(0, totalBytes - size);
@@ -591,6 +856,7 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
     };
 
     session.turns.push(turn);
+    trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION);
     session.lastActivityAt = now;
     if (input.client && !session.client) session.client = input.client;
     session.title = deriveSessionTitle(session.turns, session.id);
@@ -604,8 +870,8 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       const oldestKey = turnSessionIndex.keys().next().value;
       if (oldestKey) turnSessionIndex.delete(oldestKey);
     }
-    enforceRetention();
     persistSession(session);
+    enforceRetention();
   } catch {
     /* capture diagnostics must never affect request handling */
   }

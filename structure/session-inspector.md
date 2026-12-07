@@ -9,7 +9,7 @@ Capture is **off by default** (`DEFAULT_SESSION_INSPECTOR_SETTINGS.enabled = fal
 Enabling capture from the dashboard (`PUT /api/session-inspector/settings`) or setting `OPENCODEX_SESSION_INSPECTOR=1` records unencrypted wire payloads in exact model-evaluation order so operators can inspect full system prompts, tool definitions, message histories, Anthropic `cache_control` breakpoints, estimated cache cutoffs, and prefix divergences across turns.
 
 - Persistent settings live in `OPENCODEX_HOME/session-inspector/settings.json` (`0o600` in a `0o700` directory registered with `recordOwnedConfigPath`), independent of `config.json`.
-- Captured sessions live in memory and (when `persistToDisk` is enabled) under `OPENCODEX_HOME/session-inspector/sessions/<sessionId>.json` (`0o600`), bounded by `maxSessions`, `maxTurnsPerSession`, and `maxDiskMb`.
+- Captured sessions live in memory and (when `persistToDisk` is enabled) under `OPENCODEX_HOME/session-inspector/sessions/<sessionId>.json.gz` (`0o600`), stored as content-deduplicated gzipped envelopes (with automatic on-load migration from legacy uncompressed `.json` files) and bounded progressively by `maxSessions`, `maxTurnsPerSession`, and `maxDiskMb`.
 - When `redactSecrets` is enabled (default), known secret/token patterns are redacted and authentication headers are excluded; large base64 media payloads are summarized rather than stored verbatim.
 
 ## Module ownership

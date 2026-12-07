@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -445,5 +445,167 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     expect(sysHeadings[2]?.xmlTagName).toBe("skill");
     expect(sysHeadings[2]?.depth).toBe(1);
     expect(sysHeadings[2]?.title).toBe("<skill> · benchmark-nbharness-ui-input");
+  });
+
+  test("persists multi-turn sessions as deduplicated .json.gz, trims old rawBodyJson, and round-trips losslessly", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    const bigSystem = [
+      "# Workspace System Prompt",
+      "## Architecture",
+      "A".repeat(12_000),
+      "<available_skills>",
+      "  <skill>",
+      "    <name>storage-compaction</name>",
+      "    <description>Verify deduplicated gzip storage preserves headings and blocks.</description>",
+      "  </skill>",
+      "</available_skills>",
+    ].join("\n");
+    const tools = [
+      { name: "read_file", description: "Read a file from disk", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+      { name: "run_cmd", description: "Execute a command", input_schema: { type: "object", properties: { cmd: { type: "string" } } } },
+    ];
+
+    const messages: Array<{ role: "user" | "assistant"; content: string }> = [];
+    for (let i = 1; i <= 10; i++) {
+      messages.push({ role: "user", content: `Turn ${i} user question with context ${"U".repeat(1200)}` });
+      captureSessionTurn({
+        requestId: `dedup-req-${i}`,
+        conversationId: "conv-dedup-gz",
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        wireFormatHint: "anthropic",
+        payloadSource: "outbound",
+        body: {
+          model: "claude-sonnet-4-6",
+          tools,
+          system: [{ type: "text", text: bigSystem, cache_control: { type: "ephemeral" } }],
+          messages: [...messages],
+        },
+      });
+      finalizeSessionTurn({
+        requestId: `dedup-req-${i}`,
+        status: 200,
+        durationMs: 250,
+        usage: { inputTokens: 2000 + i * 200, outputTokens: 100 },
+      });
+      messages.push({ role: "assistant", content: `Turn ${i} assistant answer ${"R".repeat(800)}` });
+    }
+
+    const sessDir = join(tempHome, "session-inspector", "sessions");
+    const files = readdirSync(sessDir);
+    expect(files).toEqual(["conv-dedup-gz.json.gz"]);
+    const gzSize = statSync(join(sessDir, "conv-dedup-gz.json.gz")).size;
+    // 10 turns with a 12 KB system prompt + cumulative messages would be >400 KB raw JSON;
+    // deduplicated + gzipped must stay tiny (<20 KB).
+    expect(gzSize).toBeLessThan(20 * 1024);
+
+    // Reload from disk and verify 100% structured fidelity across all 10 turns
+    resetSessionInspectorForTests();
+    const detail = getCapturedSessionDetail("conv-dedup-gz");
+    expect(detail?.turns.length).toBe(10);
+    const turn1 = getCapturedSessionTurn("conv-dedup-gz", "dedup-req-1");
+    const turn10 = getCapturedSessionTurn("conv-dedup-gz", "dedup-req-10");
+    expect(turn1?.blocks[0]?.kind).toBe("tool-definitions");
+    expect(turn1?.blocks[0]?.tools?.map(t => t.name)).toEqual(["read_file", "run_cmd"]);
+    expect(turn1?.blocks[1]?.text).toBe(bigSystem);
+    expect(turn1?.blocks[1]?.headings?.length).toBeGreaterThanOrEqual(3);
+    expect(turn1?.blocks[1]?.headings?.[0]?.id).toBe(`${turn1?.blocks[1]?.id}-h-0`);
+    // Older turns drop rawBodyJson while keeping full structured blocks; latest 3 turns keep rawBodyJson.
+    expect(turn1?.rawBodyJson).toBeUndefined();
+    expect(turn10?.rawBodyJson).toBeDefined();
+    expect(turn10?.blocks[1]?.text).toBe(bigSystem);
+    expect(turn10?.blocks.length).toBeGreaterThan(turn1!.blocks.length);
+  });
+
+  test("automatically migrates legacy uncompressed .json session files to .json.gz on load without losing turns", () => {
+    const inspectorRoot = join(tempHome, "session-inspector");
+    const sessDir = join(inspectorRoot, "sessions");
+    mkdirSync(sessDir, { recursive: true });
+    writeFileSync(
+      join(inspectorRoot, "settings.json"),
+      JSON.stringify({ enabled: true, persistToDisk: true, maxSessions: 40, maxTurnsPerSession: 120, maxDiskMb: 64, redactSecrets: true }),
+      "utf8",
+    );
+
+    const parsed = parsePromptPayload({
+      model: "claude-sonnet-4-6",
+      system: "Legacy system prompt ".repeat(200),
+      messages: [{ role: "user", content: "Legacy user message" }],
+    }, { wireFormatHint: "anthropic" });
+
+    const legacySession = {
+      id: "legacy-conv-1",
+      title: "Legacy user message",
+      startedAt: Date.now() - 60_000,
+      lastActivityAt: Date.now() - 10_000,
+      turns: Array.from({ length: 5 }, (_, idx) => ({
+        id: `legacy-turn-${idx + 1}`,
+        turnNumber: idx + 1,
+        timestamp: Date.now() - (5 - idx) * 1000,
+        inFlight: idx === 4,
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        wireFormat: "anthropic",
+        payloadSource: "outbound",
+        requestMetadata: parsed.requestMetadata,
+        settingsSnapshot: parsed.settingsSnapshot,
+        settingsFingerprint: parsed.settingsFingerprint,
+        blocks: parsed.blocks,
+        totalEstimatedTokens: parsed.totalEstimatedTokens,
+        divergence: { status: idx === 0 ? "first" : "equal", sharedPrefixBlocks: parsed.blocks.length, parentTotalBlocks: parsed.blocks.length, overlapRatio: 1 },
+        cacheCutoff: { cachedTokens: 0, confidence: "none", breakpointBlockIndices: [] },
+        tree: { parentTurnId: idx === 0 ? null : `legacy-turn-${idx}`, branchId: "main", branchDepth: 0, isBranchPoint: false },
+        rawBodyJson: JSON.stringify({ turn: idx + 1, pad: "X".repeat(20_000) }),
+      })),
+    };
+    const legacyPath = join(sessDir, "legacy-conv-1.json");
+    writeFileSync(legacyPath, JSON.stringify(legacySession), "utf8");
+    const legacySize = statSync(legacyPath).size;
+
+    resetSessionInspectorForTests();
+    const list = listCapturedSessions();
+    expect(list.length).toBe(1);
+    expect(list[0]?.id).toBe("legacy-conv-1");
+    expect(list[0]?.turnCount).toBe(5);
+    expect(existsSync(legacyPath)).toBe(false);
+    const gzPath = join(sessDir, "legacy-conv-1.json.gz");
+    expect(existsSync(gzPath)).toBe(true);
+    expect(statSync(gzPath).size).toBeLessThan(legacySize / 5);
+
+    const turn5 = getCapturedSessionTurn("legacy-conv-1", "legacy-turn-5");
+    expect(turn5?.inFlight).toBe(false);
+    expect(turn5?.blocks[1]?.text).toBe("Legacy user message");
+    // Turn 1 rawBodyJson trimmed on migration, turn 5 preserved
+    expect(getCapturedSessionTurn("legacy-conv-1", "legacy-turn-1")?.rawBodyJson).toBeUndefined();
+    expect(turn5?.rawBodyJson).toBeDefined();
+  });
+
+  test("keeps multiple multi-turn sessions under a tight maxDiskMb cap instead of evicting siblings", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true, maxDiskMb: 4, maxSessions: 50 });
+    const sharedPrompt = "System policy rule ".repeat(500);
+    for (let s = 1; s <= 12; s++) {
+      for (let t = 1; t <= 8; t++) {
+        captureSessionTurn({
+          requestId: `multi-s${s}-t${t}`,
+          conversationId: `multi-session-${s}`,
+          provider: "openai",
+          model: "gpt-5.4",
+          wireFormatHint: "openai-responses",
+          payloadSource: "outbound",
+          body: {
+            model: "gpt-5.4",
+            instructions: sharedPrompt,
+            input: Array.from({ length: t }, (_, k) => ({
+              type: "message",
+              role: "user",
+              content: `Session ${s} turn ${k + 1} message body`,
+            })),
+          },
+        });
+      }
+    }
+    const state = getSessionInspectorSettingsState();
+    expect(state.sessionCount).toBe(12);
+    expect(state.storageBytes).toBeLessThan(4 * 1024 * 1024);
   });
 });

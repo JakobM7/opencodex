@@ -252,8 +252,8 @@ export interface SessionInspectorSettingsState {
 export const DEFAULT_SESSION_INSPECTOR_SETTINGS: SessionInspectorSettings = {
   enabled: false,
   persistToDisk: true,
-  maxSessions: 40,
-  maxTurnsPerSession: 120,
-  maxDiskMb: 64,
+  maxSessions: 100,
+  maxTurnsPerSession: 200,
+  maxDiskMb: 256,
   redactSecrets: true,
 };

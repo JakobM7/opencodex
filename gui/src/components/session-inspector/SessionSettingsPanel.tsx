@@ -105,7 +105,7 @@ export function SessionSettingsPanel({ state, busy, onUpdate, onClearAll }: Sess
           <input
             type="number"
             min={5}
-            max={200}
+            max={500}
             className={fieldControl}
             value={maxSessionsDraft}
             onChange={e => setMaxSessionsDraft(e.target.value)}
@@ -117,7 +117,7 @@ export function SessionSettingsPanel({ state, busy, onUpdate, onClearAll }: Sess
           <input
             type="number"
             min={10}
-            max={500}
+            max={1000}
             className={fieldControl}
             value={maxTurnsDraft}
             onChange={e => setMaxTurnsDraft(e.target.value)}
@@ -129,7 +129,7 @@ export function SessionSettingsPanel({ state, busy, onUpdate, onClearAll }: Sess
           <input
             type="number"
             min={4}
-            max={512}
+            max={4096}
             className={fieldControl}
             value={maxDiskDraft}
             onChange={e => setMaxDiskDraft(e.target.value)}
