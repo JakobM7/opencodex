@@ -205,6 +205,22 @@ function extractResponsesOutputItems(output: unknown): RawResponseItem[] {
   return items;
 }
 
+export function extractResponseIdFromJson(
+  raw: unknown,
+  protocol: ResponseCaptureProtocol,
+): string | undefined {
+  const rec = asRec(raw);
+  if (!rec) return undefined;
+  if (protocol === "anthropic") {
+    return typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : undefined;
+  }
+  if (protocol === "openai-responses") {
+    const root = asRec(rec.response) ?? rec;
+    return typeof root.id === "string" && root.id.trim() ? root.id.trim() : undefined;
+  }
+  return undefined;
+}
+
 export function parseResponseJsonToBlocks(
   raw: unknown,
   protocol: ResponseCaptureProtocol,
@@ -288,6 +304,7 @@ export class SseResponseAccumulator {
   private readonly protocol: ResponseCaptureProtocol;
   private buffer = "";
   private totalChars = 0;
+  private upstreamResponseId?: string;
 
   // Anthropic indexed blocks
   private readonly anthropicBlocks = new Map<number, RawResponseItem>();
@@ -324,6 +341,10 @@ export class SseResponseAccumulator {
       this.processFrame(frame);
       boundary = this.findEventBoundary();
     }
+  }
+
+  getUpstreamResponseId(): string | undefined {
+    return this.upstreamResponseId;
   }
 
   finish(redact = true): PromptBlock[] {
@@ -431,6 +452,14 @@ export class SseResponseAccumulator {
     const type = typeof rec.type === "string" ? rec.type : "";
     const idx = typeof rec.index === "number" ? rec.index : 0;
 
+    if (type === "message_start") {
+      const msg = asRec(rec.message);
+      if (typeof msg?.id === "string" && msg.id.trim()) {
+        this.upstreamResponseId = msg.id.trim();
+      }
+      return;
+    }
+
     if (type === "content_block_start") {
       const cb = asRec(rec.content_block);
       if (!cb) return;
@@ -500,9 +529,13 @@ export class SseResponseAccumulator {
   private handleResponsesEvent(rec: Record<string, unknown>): void {
     const type = typeof rec.type === "string" ? rec.type : "";
 
-    if (type === "response.completed" || type === "response.incomplete") {
+    if (type === "response.created" || type === "response.completed" || type === "response.incomplete") {
       const resp = asRec(rec.response);
-      if (resp && Array.isArray(resp.output) && resp.output.length > 0) {
+      if (typeof resp?.id === "string" && resp.id.trim()) {
+        this.upstreamResponseId = resp.id.trim();
+      }
+      if ((type === "response.completed" || type === "response.incomplete")
+        && resp && Array.isArray(resp.output) && resp.output.length > 0) {
         this.responsesFinalOutput = resp.output;
       }
       return;

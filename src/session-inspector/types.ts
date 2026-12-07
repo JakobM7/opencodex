@@ -77,6 +77,10 @@ export interface PromptBlock {
   /** Wire hash (includes cache_control markers). */
   wireHash: string;
   truncated?: boolean;
+  /** True for per-turn telemetry/billing headers (e.g. `x-anthropic-billing-header`) stripped before caching. */
+  volatileHeader?: boolean;
+  /** True when reconstructed from the parent turn of a server-side thread/delta continuation. */
+  inheritedFromThread?: boolean;
 }
 
 export type PrefixDivergenceStatus = "first" | "append-only" | "equal" | "diverged";
@@ -143,6 +147,15 @@ export interface CapturedTurnUsage {
   reasoningOutputTokens?: number;
 }
 
+export interface TurnContinuationMetadata {
+  mode: "anthropic-thread" | "openai-previous-response" | "inferred-delta";
+  previousResponseId?: string;
+  /** Number of blocks reconstructed from the parent turn's server-side thread context. */
+  inheritedBlockCount: number;
+  /** Number of newly sent delta blocks in this request (excluding volatile billing headers). */
+  deltaBlockCount: number;
+}
+
 export interface CapturedTurn {
   id: string;
   turnNumber: number;
@@ -160,6 +173,10 @@ export interface CapturedTurn {
   wireFormat: WireFormat;
   payloadSource: "outbound" | "inbound-fallback";
   endpointPath?: string;
+  /** Upstream provider response/message ID (`msg_...` or `resp_...`) for server-side thread linking. */
+  upstreamResponseId?: string;
+  /** Present when this turn was a delta continuation reconstructed from an earlier server-side thread turn. */
+  continuation?: TurnContinuationMetadata;
   usage?: CapturedTurnUsage;
   requestMetadata: Record<string, unknown>;
   settingsSnapshot: Record<string, unknown>;
@@ -201,6 +218,9 @@ export interface CapturedTurnSummary {
   lastUserPreview?: string;
   responsePreview?: string;
   responseToolCount?: number;
+  isDeltaContinuation?: boolean;
+  inheritedBlockCount?: number;
+  deltaBlockCount?: number;
 }
 
 export interface SessionSummary {

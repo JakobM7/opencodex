@@ -401,6 +401,17 @@ export function PromptInspector({
                 {t("sessions.automaticCacheBadge", { ttl: turn.cacheCutoff.automaticCacheControl.ttl ?? "5m" })}
               </span>
             )}
+            {turn.continuation && (
+              <span
+                className="si-pill si-pill--subtle"
+                title={t("sessions.threadDeltaTooltip", {
+                  inherited: turn.continuation.inheritedBlockCount,
+                  added: turn.continuation.deltaBlockCount,
+                })}
+              >
+                {t("sessions.threadDeltaBadge", { added: turn.continuation.deltaBlockCount })}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-3 font-mono text-[12px] text-fg-muted tabular-nums">
@@ -662,6 +673,11 @@ export function PromptInspector({
                     </button>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {turn.continuation && !block.inheritedFromThread && !block.volatileHeader && (
+                        <span className="si-pill si-pill--cache si-pill--xs">
+                          {t("sessions.deltaNewBadge")}
+                        </span>
+                      )}
                       {isDivergent && (
                         <span className="si-pill si-pill--danger si-pill--xs">
                           {t("sessions.prefixChangedBadge")}

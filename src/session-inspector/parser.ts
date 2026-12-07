@@ -365,6 +365,50 @@ function parseToolDefinitions(rawTools: unknown[], wireFormat: WireFormat, model
   return result;
 }
 
+export const ANTHROPIC_BILLING_HEADER_HASH = "anthropic-billing-header";
+
+/** Detects Claude Code's per-turn `x-anthropic-billing-header:` system block (stripped before caching). */
+export function isAnthropicBillingHeaderText(text: string | undefined): boolean {
+  return typeof text === "string" && /^\s*x-anthropic-billing-header\s*:/i.test(text);
+}
+
+export interface TurnContinuationHint {
+  mode: "anthropic-thread" | "openai-previous-response";
+  previousResponseId?: string;
+  threadCreate?: boolean;
+}
+
+function extractTurnContinuationHint(body: Rec, wireFormat: WireFormat): TurnContinuationHint | undefined {
+  if (wireFormat === "anthropic" && isRec(body.thread)) {
+    const threadType = typeof body.thread.type === "string" ? body.thread.type.trim().toLowerCase() : "";
+    if (threadType === "continue") {
+      const diag = isRec(body.diagnostics) ? body.diagnostics : null;
+      const prevId = typeof body.thread.previous_message_id === "string" && body.thread.previous_message_id.trim()
+        ? body.thread.previous_message_id.trim()
+        : typeof diag?.previous_message_id === "string" && diag.previous_message_id.trim()
+          ? diag.previous_message_id.trim()
+          : undefined;
+      return {
+        mode: "anthropic-thread",
+        ...(prevId ? { previousResponseId: prevId } : {}),
+      };
+    }
+    if (threadType === "create") {
+      return {
+        mode: "anthropic-thread",
+        threadCreate: true,
+      };
+    }
+  }
+  if (wireFormat === "openai-responses" && typeof body.previous_response_id === "string" && body.previous_response_id.trim()) {
+    return {
+      mode: "openai-previous-response",
+      previousResponseId: body.previous_response_id.trim(),
+    };
+  }
+  return undefined;
+}
+
 interface BlockDraft {
   section: PromptBlockSection;
   sectionIndex: number;
@@ -383,6 +427,7 @@ interface BlockDraft {
   contentHash: string;
   wireHash: string;
   truncated?: boolean;
+  volatileHeader?: boolean;
 }
 
 function buildToolsBlock(rawTools: unknown[], wireFormat: WireFormat, modelId: string | undefined, redact: boolean): BlockDraft | null {
@@ -423,44 +468,55 @@ function parseAnthropicBody(body: Rec, modelId: string | undefined, redact: bool
   // 2. System
   if (typeof body.system === "string" && body.system.length > 0) {
     const { text, truncated } = sanitizeText(body.system, redact);
+    const isBilling = isAnthropicBillingHeaderText(body.system);
     const canon = canonicalJson({ section: "system", text: body.system });
     drafts.push({
       section: "system",
       sectionIndex: 0,
       kind: "system",
       role: "system",
-      label: "System",
+      label: isBilling ? "Billing Header" : "System",
       text,
-      preview: makePreview(text, "System prompt"),
+      preview: makePreview(text, isBilling ? "Anthropic billing header" : "System prompt"),
       estimatedTokens: estimateTokens(body.system, modelId),
-      contentHash: sha12(canon),
+      contentHash: isBilling ? ANTHROPIC_BILLING_HEADER_HASH : sha12(canon),
       wireHash: sha12(canon),
       ...(truncated ? { truncated: true } : {}),
+      ...(isBilling ? { volatileHeader: true } : {}),
     });
   } else if (Array.isArray(body.system)) {
-    body.system.forEach((raw, idx) => {
-      const cacheControl = readCacheControl(raw);
+    const systemEntries = body.system.map((raw) => {
       const rawText = typeof raw === "string"
         ? raw
         : isRec(raw) && typeof raw.text === "string"
           ? raw.text
           : safeJsonPretty(raw, redact);
+      return { raw, rawText, isBilling: isAnthropicBillingHeaderText(rawText) };
+    });
+    const realSystemCount = systemEntries.filter(e => !e.isBilling).length;
+    let realSystemNum = 0;
+    systemEntries.forEach(({ raw, rawText, isBilling }, idx) => {
+      const cacheControl = readCacheControl(raw);
       const { text, truncated } = sanitizeText(rawText, redact);
       const stripped = canonicalJson(stripCacheControl(raw));
       const full = canonicalJson(raw);
+      const label = isBilling
+        ? "Billing Header"
+        : (realSystemCount > 1 ? `System #${++realSystemNum}` : "System");
       drafts.push({
         section: "system",
         sectionIndex: idx,
         kind: "system",
         role: "system",
-        label: body.system && Array.isArray(body.system) && body.system.length > 1 ? `System #${idx + 1}` : "System",
+        label,
         text,
-        preview: makePreview(text, `System block ${idx + 1}`),
+        preview: makePreview(text, isBilling ? "Anthropic billing header" : `System block ${idx + 1}`),
         ...(cacheControl ? { cacheControl } : {}),
         estimatedTokens: estimateTokens(rawText, modelId),
-        contentHash: sha12(stripped),
+        contentHash: isBilling ? ANTHROPIC_BILLING_HEADER_HASH : sha12(stripped),
         wireHash: sha12(full),
         ...(truncated ? { truncated: true } : {}),
+        ...(isBilling ? { volatileHeader: true } : {}),
       });
     });
   }
@@ -1110,6 +1166,7 @@ const REQUEST_METADATA_KEYS = [
   "store",
   "truncation",
   "previous_response_id",
+  "thread",
   "text",
   "response_format",
 ] as const;
@@ -1148,6 +1205,7 @@ export interface ParsedPromptPayload {
   requestMetadata: Record<string, unknown>;
   settingsSnapshot: Record<string, unknown>;
   settingsFingerprint: string;
+  continuationHint?: TurnContinuationHint;
 }
 
 export function parsePromptPayload(
@@ -1233,6 +1291,7 @@ export function parsePromptPayload(
   }
 
   const automaticCacheControl = wireFormat === "anthropic" ? readCacheControl(body) : undefined;
+  const continuationHint = extractTurnContinuationHint(body, wireFormat);
 
   return {
     wireFormat,
@@ -1244,5 +1303,6 @@ export function parsePromptPayload(
     requestMetadata,
     settingsSnapshot,
     settingsFingerprint: sha12(canonicalJson(settingsSnapshot)),
+    ...(continuationHint ? { continuationHint } : {}),
   };
 }

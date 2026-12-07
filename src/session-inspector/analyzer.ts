@@ -75,6 +75,30 @@ function firstChangedLineSnippets(
   };
 }
 
+/**
+ * Compare two prompt blocks for prefix equivalence:
+ * - Volatile billing headers (e.g. `x-anthropic-billing-header`) always match each other.
+ * - Normal blocks compare by `contentHash` (which already ignores moving `cache_control` markers).
+ * - Blocks reconstructed from SSE responses (which lack Anthropic's opaque thinking signatures)
+ *   fall back to matching kind + tool identity + normalized text against later full resends.
+ */
+function blocksMatchForPrefix(left: PromptBlock, right: PromptBlock): boolean {
+  if (left.section !== right.section) return false;
+  if (left.volatileHeader && right.volatileHeader) return true;
+  if (left.contentHash === right.contentHash) return true;
+  if (left.inheritedFromThread || right.inheritedFromThread) {
+    if (left.kind !== right.kind) return false;
+    if (left.toolName !== right.toolName || left.toolCallId !== right.toolCallId) return false;
+    if (left.kind === "tool-definitions") {
+      return left.toolCount === right.toolCount && left.preview === right.preview;
+    }
+    const lt = (left.text ?? "").trim();
+    const rt = (right.text ?? "").trim();
+    return lt.length > 0 && lt === rt;
+  }
+  return false;
+}
+
 /** Share of message-section blocks from `parent` that still appear at the start of `current`'s messages. */
 function messagePrefixOverlap(
   parentBlocks: readonly PromptBlock[],
@@ -85,7 +109,7 @@ function messagePrefixOverlap(
   if (leftMsgs.length === 0) return 1;
   const minLen = Math.min(leftMsgs.length, rightMsgs.length);
   let shared = 0;
-  while (shared < minLen && leftMsgs[shared]!.contentHash === rightMsgs[shared]!.contentHash) shared++;
+  while (shared < minLen && blocksMatchForPrefix(leftMsgs[shared]!, rightMsgs[shared]!)) shared++;
   return shared / leftMsgs.length;
 }
 
@@ -111,7 +135,7 @@ export function computePrefixDivergence(
   const right = current.blocks;
   const minLen = Math.min(left.length, right.length);
   let shared = 0;
-  while (shared < minLen && left[shared]!.contentHash === right[shared]!.contentHash && left[shared]!.section === right[shared]!.section) {
+  while (shared < minLen && blocksMatchForPrefix(left[shared]!, right[shared]!)) {
     shared++;
   }
 

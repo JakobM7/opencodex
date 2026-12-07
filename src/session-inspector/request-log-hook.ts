@@ -12,6 +12,7 @@ import {
   shouldRedactSessionInspectorSecrets,
 } from "./store";
 import {
+  extractResponseIdFromJson,
   parseResponseJsonToBlocks,
   SseResponseAccumulator,
   type ResponseCaptureProtocol,
@@ -117,7 +118,10 @@ export function wrapSessionInspectorResponse(
         try {
           const parsed = JSON.parse(raw);
           const blocks = parseResponseJsonToBlocks(parsed, protocol, redact);
-          if (blocks.length > 0) attachSessionTurnResponse(turnId, blocks);
+          const upstreamResponseId = extractResponseIdFromJson(parsed, protocol);
+          if (blocks.length > 0 || upstreamResponseId) {
+            attachSessionTurnResponse(turnId, blocks, upstreamResponseId);
+          }
         } catch { /* ignore malformed JSON */ }
       }).catch(() => {});
     } catch { /* response body already locked/used */ }
@@ -138,7 +142,10 @@ export function wrapSessionInspectorResponse(
         const tail = decoder.decode();
         if (tail) accumulator.push(tail);
         const blocks = accumulator.finish(redact);
-        if (blocks.length > 0) attachSessionTurnResponse(turnId, blocks);
+        const upstreamResponseId = accumulator.getUpstreamResponseId();
+        if (blocks.length > 0 || upstreamResponseId) {
+          attachSessionTurnResponse(turnId, blocks, upstreamResponseId);
+        }
       } catch { /* capture must never disrupt stream */ }
     };
 

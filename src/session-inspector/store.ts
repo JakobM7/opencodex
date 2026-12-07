@@ -29,7 +29,12 @@ import { getConfigDir } from "../config";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { redactSecretString } from "../lib/redact";
 import { computeCacheCutoff, placeTurnInTree } from "./analyzer";
-import { parsePromptPayload } from "./parser";
+import { parsePromptPayload, type ParsedPromptPayload } from "./parser";
+import {
+  isInferredAnthropicDeltaTurn,
+  reconstructThreadContinuation,
+  repairSessionThreadContinuations,
+} from "./thread-reconstruct";
 import {
   DEFAULT_SESSION_INSPECTOR_SETTINGS,
   type CapturedTurn,
@@ -42,6 +47,7 @@ import {
   type SessionInspectorSettings,
   type SessionInspectorSettingsState,
   type SessionSummary,
+  type TurnContinuationMetadata,
   type WireFormat,
 } from "./types";
 
@@ -102,7 +108,16 @@ let cachedSettings: SessionInspectorSettings = { ...DEFAULT_SESSION_INSPECTOR_SE
 const sessions = new Map<string, StoredSession>();
 const pendingByRequestId = new Map<string, PendingTurnCapture>();
 const turnSessionIndex = new Map<string, string>();
+const upstreamResponseIndex = new Map<string, { sessionId: string; turnId: string }>();
 const fallbackSessionIndex = new Map<string, { sessionId: string; lastSeenAt: number }>();
+
+function indexSessionUpstreamResponses(session: StoredSession): void {
+  for (const turn of session.turns) {
+    if (turn.upstreamResponseId) {
+      upstreamResponseIndex.set(turn.upstreamResponseId, { sessionId: session.id, turnId: turn.id });
+    }
+  }
+}
 
 function inspectorDir(): string {
   return join(getConfigDir(), "session-inspector");
@@ -318,6 +333,7 @@ function loadFromDiskIfNeeded(): void {
   sessions.clear();
   pendingByRequestId.clear();
   turnSessionIndex.clear();
+  upstreamResponseIndex.clear();
   fallbackSessionIndex.clear();
   cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 
@@ -343,7 +359,14 @@ function loadFromDiskIfNeeded(): void {
           const rawBytes = readFileSync(join(dir, file));
           const jsonText = Buffer.from(Bun.gunzipSync(rawBytes)).toString("utf8");
           const session = deserializeSession(JSON.parse(jsonText));
-          if (session) sessions.set(session.id, session);
+          if (session) {
+            const repaired = repairSessionThreadContinuations(session.turns);
+            sessions.set(session.id, session);
+            indexSessionUpstreamResponses(session);
+            if (repaired && cachedSettings.persistToDisk) {
+              persistSession(session);
+            }
+          }
         } catch {
           /* ignore corrupt gzip session file */
         }
@@ -360,7 +383,9 @@ function loadFromDiskIfNeeded(): void {
             continue;
           }
           trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION);
+          repairSessionThreadContinuations(session.turns);
           sessions.set(session.id, session);
+          indexSessionUpstreamResponses(session);
           if (cachedSettings.persistToDisk) {
             persistSession(session);
             if (existsSync(sessionGzPath(session.id))) {
@@ -588,6 +613,11 @@ function summarizeTurn(turn: CapturedTurn): CapturedTurnSummary {
     ...(lastUser?.preview ? { lastUserPreview: lastUser.preview } : {}),
     ...(responsePreview ? { responsePreview } : {}),
     ...(respToolCount > 0 ? { responseToolCount: respToolCount } : {}),
+    ...(turn.continuation ? {
+      isDeltaContinuation: true,
+      inheritedBlockCount: turn.continuation.inheritedBlockCount,
+      deltaBlockCount: turn.continuation.deltaBlockCount,
+    } : {}),
   };
 }
 
@@ -652,6 +682,7 @@ function summarizeSession(session: StoredSession, now = Date.now()): SessionSumm
 
 function resolveSessionId(input: {
   conversationId?: string;
+  previousResponseId?: string;
   client?: string;
   provider?: string;
   blocks: CapturedTurn["blocks"];
@@ -660,8 +691,12 @@ function resolveSessionId(input: {
   if (input.conversationId && input.conversationId.trim()) {
     return input.conversationId.trim().slice(0, 64);
   }
-  // Fallback grouping for headerless clients: group by client + provider + system/first-user fingerprint within 30m.
-  const firstSys = input.blocks.find(b => b.section === "system" || b.section === "instructions");
+  if (input.previousResponseId) {
+    const linked = upstreamResponseIndex.get(input.previousResponseId);
+    if (linked && sessions.has(linked.sessionId)) return linked.sessionId;
+  }
+  // Fallback grouping for headerless clients: group by client + provider + non-volatile system/first-user fingerprint within 30m.
+  const firstSys = input.blocks.find(b => (b.section === "system" || b.section === "instructions") && !b.volatileHeader);
   const firstUser = input.blocks.find(b => b.kind === "user");
   const fp = createHash("sha256")
     .update(JSON.stringify([input.client ?? "unknown", input.provider ?? "", firstSys?.contentHash ?? "", firstUser?.contentHash ?? ""]))
@@ -680,6 +715,68 @@ function resolveSessionId(input: {
     if (oldest) fallbackSessionIndex.delete(oldest);
   }
   return sessionId;
+}
+
+function resolveReconstructedPayload(
+  parsed: ParsedPromptPayload,
+  priorTurns: readonly CapturedTurn[],
+): {
+  blocks: PromptBlock[];
+  totalEstimatedTokens: number;
+  breakpointBlockIndices: number[];
+  continuation?: TurnContinuationMetadata;
+} {
+  if (priorTurns.length === 0) {
+    return {
+      blocks: parsed.blocks,
+      totalEstimatedTokens: parsed.totalEstimatedTokens,
+      breakpointBlockIndices: parsed.breakpointBlockIndices,
+    };
+  }
+
+  const hint = parsed.continuationHint;
+  if (hint?.threadCreate) {
+    return {
+      blocks: parsed.blocks,
+      totalEstimatedTokens: parsed.totalEstimatedTokens,
+      breakpointBlockIndices: parsed.breakpointBlockIndices,
+    };
+  }
+
+  let mode: TurnContinuationMetadata["mode"] | null = null;
+  let prevId: string | undefined;
+
+  if (hint && !hint.threadCreate) {
+    mode = hint.mode;
+    prevId = hint.previousResponseId;
+  } else if (isInferredAnthropicDeltaTurn({
+    wireFormat: parsed.wireFormat,
+    blocks: parsed.blocks,
+    requestMetadata: parsed.requestMetadata,
+    parentTurn: priorTurns[priorTurns.length - 1],
+  })) {
+    mode = "inferred-delta";
+  }
+
+  if (!mode) {
+    return {
+      blocks: parsed.blocks,
+      totalEstimatedTokens: parsed.totalEstimatedTokens,
+      breakpointBlockIndices: parsed.breakpointBlockIndices,
+    };
+  }
+
+  const linkedParent = prevId
+    ? priorTurns.find(t => t.upstreamResponseId === prevId)
+    : undefined;
+  const parentTurn = linkedParent ?? priorTurns[priorTurns.length - 1]!;
+  return reconstructThreadContinuation({
+    parentTurn,
+    deltaBlocks: parsed.blocks,
+    wireFormat: parsed.wireFormat,
+    mode,
+    previousResponseId: prevId,
+  });
 }
 
 function sanitizeEndpointPath(url: string | undefined): string | undefined {
@@ -756,8 +853,9 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       if (existingSession && existingTurnIdx >= 0) {
         const priorTurns = existingSession.turns.slice(0, existingTurnIdx);
         const existingTurn = existingSession.turns[existingTurnIdx]!;
+        const effective = resolveReconstructedPayload(parsed, priorTurns);
         const { tree, divergence } = placeTurnInTree(priorTurns, {
-          blocks: parsed.blocks,
+          blocks: effective.blocks,
           settingsSnapshot: parsed.settingsSnapshot,
           settingsFingerprint: parsed.settingsFingerprint,
         });
@@ -774,15 +872,16 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
           requestMetadata: parsed.requestMetadata,
           settingsSnapshot: parsed.settingsSnapshot,
           settingsFingerprint: parsed.settingsFingerprint,
-          blocks: parsed.blocks,
-          totalEstimatedTokens: parsed.totalEstimatedTokens,
+          blocks: effective.blocks,
+          totalEstimatedTokens: effective.totalEstimatedTokens,
+          ...(effective.continuation ? { continuation: effective.continuation } : {}),
           divergence,
           cacheCutoff: computeCacheCutoff({
-            blocks: parsed.blocks,
-            totalEstimatedTokens: parsed.totalEstimatedTokens,
+            blocks: effective.blocks,
+            totalEstimatedTokens: effective.totalEstimatedTokens,
             usage: existingTurn.usage,
             automaticCacheControl: parsed.automaticCacheControl,
-            breakpointBlockIndices: parsed.breakpointBlockIndices,
+            breakpointBlockIndices: effective.breakpointBlockIndices,
           }),
           tree,
           ...(rawSerialized.json ? { rawBodyJson: rawSerialized.json } : {}),
@@ -798,6 +897,7 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
 
     const sessionId = resolveSessionId({
       conversationId: input.conversationId,
+      previousResponseId: parsed.continuationHint?.previousResponseId,
       client: input.client,
       provider: input.provider,
       blocks: parsed.blocks,
@@ -818,8 +918,9 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       sessions.set(sessionId, session);
     }
 
+    const effective = resolveReconstructedPayload(parsed, session.turns);
     const { tree, divergence } = placeTurnInTree(session.turns, {
-      blocks: parsed.blocks,
+      blocks: effective.blocks,
       settingsSnapshot: parsed.settingsSnapshot,
       settingsFingerprint: parsed.settingsFingerprint,
     });
@@ -841,14 +942,15 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       requestMetadata: parsed.requestMetadata,
       settingsSnapshot: parsed.settingsSnapshot,
       settingsFingerprint: parsed.settingsFingerprint,
-      blocks: parsed.blocks,
-      totalEstimatedTokens: parsed.totalEstimatedTokens,
+      blocks: effective.blocks,
+      totalEstimatedTokens: effective.totalEstimatedTokens,
+      ...(effective.continuation ? { continuation: effective.continuation } : {}),
       divergence,
       cacheCutoff: computeCacheCutoff({
-        blocks: parsed.blocks,
-        totalEstimatedTokens: parsed.totalEstimatedTokens,
+        blocks: effective.blocks,
+        totalEstimatedTokens: effective.totalEstimatedTokens,
         automaticCacheControl: parsed.automaticCacheControl,
-        breakpointBlockIndices: parsed.breakpointBlockIndices,
+        breakpointBlockIndices: effective.breakpointBlockIndices,
       }),
       tree,
       ...(rawSerialized.json ? { rawBodyJson: rawSerialized.json } : {}),
@@ -937,9 +1039,13 @@ export function shouldRedactSessionInspectorSecrets(): boolean {
   return cachedSettings.redactSecrets;
 }
 
-/** Attach captured model output blocks (thinking, assistant text, tool calls) to a turn. */
-export function attachSessionTurnResponse(turnId: string, responseBlocks: CapturedTurn["blocks"]): void {
-  if (!isSessionInspectorEnabled() || responseBlocks.length === 0) return;
+/** Attach captured model output blocks (thinking, assistant text, tool calls) and upstream ID to a turn. */
+export function attachSessionTurnResponse(
+  turnId: string,
+  responseBlocks: CapturedTurn["blocks"],
+  upstreamResponseId?: string,
+): void {
+  if (!isSessionInspectorEnabled() || (responseBlocks.length === 0 && !upstreamResponseId)) return;
   try {
     loadFromDiskIfNeeded();
     let sessionId = turnSessionIndex.get(turnId) ?? pendingByRequestId.get(turnId)?.sessionId;
@@ -956,7 +1062,15 @@ export function attachSessionTurnResponse(turnId: string, responseBlocks: Captur
     if (!session) return;
     const turn = session.turns.find(t => t.id === turnId);
     if (!turn) return;
-    turn.responseBlocks = responseBlocks;
+    if (responseBlocks.length > 0) turn.responseBlocks = responseBlocks;
+    if (upstreamResponseId) {
+      turn.upstreamResponseId = upstreamResponseId;
+      upstreamResponseIndex.set(upstreamResponseId, { sessionId, turnId });
+      if (upstreamResponseIndex.size > 2048) {
+        const oldestKey = upstreamResponseIndex.keys().next().value;
+        if (oldestKey) upstreamResponseIndex.delete(oldestKey);
+      }
+    }
     session.lastActivityAt = Math.max(session.lastActivityAt, Date.now());
     persistSession(session);
   } catch {
@@ -1031,6 +1145,7 @@ export function clearCapturedSessions(): number {
   sessions.clear();
   pendingByRequestId.clear();
   turnSessionIndex.clear();
+  upstreamResponseIndex.clear();
   fallbackSessionIndex.clear();
   return count;
 }
@@ -1041,6 +1156,7 @@ export function resetSessionInspectorForTests(): void {
   sessions.clear();
   pendingByRequestId.clear();
   turnSessionIndex.clear();
+  upstreamResponseIndex.clear();
   fallbackSessionIndex.clear();
   cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 }

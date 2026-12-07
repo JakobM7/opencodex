@@ -608,4 +608,279 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     expect(state.sessionCount).toBe(12);
     expect(state.storageBytes).toBeLessThan(4 * 1024 * 1024);
   });
+
+  test("reconstructs Claude Code message-threads delta continuations and ignores volatile x-anthropic-billing-header", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+
+    const betaHeaders = {
+      "anthropic-beta": "claude-code-20250219,message-threads-2026-08-12",
+      "user-agent": "claude-cli/2.1.335 (external, claude-desktop)",
+    };
+
+    // Turn 1: full thread creation (with billing header + real system + tools + user message)
+    const logCtx1: SessionInspectorLogContext = {
+      provider: "anthropic-native",
+      model: "claude-opus-5-5",
+      client: "claude_desktop",
+    };
+    recordSessionInspectorPayload(logCtx1, {
+      wireFormatHint: "anthropic",
+      payloadSource: "outbound",
+      headers: betaHeaders,
+      body: {
+        model: "claude-opus-5-5",
+        thread: { type: "create" },
+        tools: [
+          { name: "mcp__ptc__run_code", description: "Run code snippet", input_schema: { type: "object" } },
+          { name: "Read", description: "Read file", input_schema: { type: "object" } },
+        ],
+        system: [
+          { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.335; cch=b11fc; cc_prompt_id=p1" },
+          { type: "text", text: "You are Claude Code, Anthropic's official CLI." },
+          { type: "text", text: "Follow concise output guidelines." },
+        ],
+        messages: [
+          { role: "user", content: [{ type: "text", text: "Investigate UI latency in NBHarness." }] },
+        ],
+      },
+    });
+
+    // Stream Turn 1 response carrying message.id + thinking + tool_use
+    const sse1 = [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_cc_turn1", model: "claude-opus-5-5", role: "assistant" } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Inspecting renderer IPC calls." } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_ptc_1", name: "mcp__ptc__run_code", input: {} } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"code":"ls"}' } })}\n\n`,
+    ].join("");
+    const resp1 = wrapSessionInspectorResponse(
+      logCtx1,
+      new Response(new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(sse1)); c.close(); },
+      }), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+      "anthropic",
+    );
+    await resp1.text();
+
+    // Turn 2: headerless delta continuation (NO conversationId, NO tools, ONLY new cch billing header + tool_result + user reminder)
+    const logCtx2: SessionInspectorLogContext = {
+      provider: "anthropic-native",
+      model: "claude-opus-5-5",
+      client: "claude_desktop",
+    };
+    recordSessionInspectorPayload(logCtx2, {
+      wireFormatHint: "anthropic",
+      payloadSource: "outbound",
+      headers: betaHeaders,
+      body: {
+        model: "claude-opus-5-5",
+        thread: { type: "continue", previous_message_id: "msg_cc_turn1" },
+        system: [
+          { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.335; cch=9f88e; cc_prompt_id=p1" },
+        ],
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_ptc_1", content: "src/renderer/main.ts" },
+              { type: "text", text: "Output style reminder." },
+            ],
+          },
+        ],
+      },
+    });
+
+    // Must stay grouped in the SAME single session via previous_message_id!
+    const sessions = listCapturedSessions();
+    expect(sessions.length).toBe(1);
+    expect(sessions[0]!.turnCount).toBe(2);
+
+    const detail = getCapturedSessionDetail(sessions[0]!.id);
+    const turn2 = detail?.selectedTurn;
+    expect(turn2).toBeDefined();
+    expect(turn2!.continuation?.mode).toBe("anthropic-thread");
+    expect(turn2!.continuation?.previousResponseId).toBe("msg_cc_turn1");
+    // Must stay on main trunk with append-only (NO false system-changed / tools-changed break!)
+    expect(turn2!.divergence.status).toBe("append-only");
+    expect(turn2!.tree.branchId).toBe("main");
+    expect(turn2!.tree.branchDepth).toBe(0);
+
+    // Full reconstructed wire order: tools -> Billing Header -> System #1 -> System #2 -> User -> Thinking -> Tool Call -> Tool Result -> User
+    expect(turn2!.blocks.map(b => b.kind)).toEqual([
+      "tool-definitions",
+      "system",
+      "system",
+      "system",
+      "user",
+      "thinking",
+      "tool-call",
+      "tool-result",
+      "user",
+    ]);
+    expect(turn2!.blocks[0]!.inheritedFromThread).toBe(true);
+    expect(turn2!.blocks[1]!.label).toBe("Billing Header");
+    expect(turn2!.blocks[1]!.volatileHeader).toBe(true);
+    expect(turn2!.blocks[1]!.text).toContain("cch=9f88e");
+    expect(turn2!.blocks[2]!.label).toBe("System #1");
+    expect(turn2!.blocks[2]!.inheritedFromThread).toBe(true);
+    expect(turn2!.blocks[3]!.label).toBe("System #2");
+    // Tool result resolves real tool name from Turn 1's captured responseBlocks!
+    expect(turn2!.blocks[7]!.toolName).toBe("mcp__ptc__run_code");
+    expect(turn2!.blocks[7]!.label).toBe("Tool Result: mcp__ptc__run_code");
+    expect(turn2!.blocks[7]!.inheritedFromThread).toBeUndefined();
+  });
+
+  test("reconstructs OpenAI Responses previous_response_id continuations and repairs legacy delta sessions on load", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+
+    // OpenAI Responses previous_response_id test
+    const ctx1: SessionInspectorLogContext = { provider: "openai", model: "gpt-5.4", client: "codex" };
+    recordSessionInspectorPayload(ctx1, {
+      wireFormatHint: "openai-responses",
+      payloadSource: "outbound",
+      body: {
+        model: "gpt-5.4",
+        instructions: "You are Codex.",
+        tools: [{ type: "function", name: "shell", description: "Run shell" }],
+        input: [{ type: "message", role: "user", content: "Check git status" }],
+      },
+    });
+    const respJson = new Response(JSON.stringify({
+      id: "resp_oai_1",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Working tree is clean." }] }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const wrapped = wrapSessionInspectorResponse(ctx1, respJson, "openai-responses");
+    await wrapped.text();
+    // Allow microtask for JSON response capture to complete
+    await new Promise(r => setTimeout(r, 10));
+
+    const ctx2: SessionInspectorLogContext = { provider: "openai", model: "gpt-5.4", client: "codex" };
+    recordSessionInspectorPayload(ctx2, {
+      wireFormatHint: "openai-responses",
+      payloadSource: "outbound",
+      body: {
+        model: "gpt-5.4",
+        previous_response_id: "resp_oai_1",
+        input: [{ type: "message", role: "user", content: "Now run tests." }],
+      },
+    });
+
+    const list = listCapturedSessions();
+    expect(list.length).toBe(1);
+    const detail = getCapturedSessionDetail(list[0]!.id);
+    expect(detail?.turns.length).toBe(2);
+    expect(detail?.selectedTurn?.continuation?.mode).toBe("openai-previous-response");
+    expect(detail?.selectedTurn?.blocks.map(b => b.kind)).toEqual([
+      "system",
+      "tool-definitions",
+      "user",
+      "assistant",
+      "user",
+    ]);
+    expect(detail?.selectedTurn?.divergence.status).toBe("append-only");
+
+    // Legacy persisted Claude Code delta session auto-repair on reload
+    clearCapturedSessions();
+    const sessDir = join(tempHome, "session-inspector", "sessions");
+    mkdirSync(sessDir, { recursive: true });
+    const t1Parsed = parsePromptPayload({
+      model: "claude-opus-5-5",
+      tools: [{ name: "Bash", description: "Run bash" }],
+      system: [
+        { type: "text", text: "x-anthropic-billing-header: cc_version=2.1; cch=aaa11" },
+        { type: "text", text: "Real Claude system prompt." },
+      ],
+      messages: [{ role: "user", content: "First question" }],
+    }, {
+      wireFormatHint: "anthropic",
+      headers: { "anthropic-beta": "message-threads-2026-08-12" },
+    });
+    const t2Parsed = parsePromptPayload({
+      model: "claude-opus-5-5",
+      system: [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1; cch=bbb22" }],
+      messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "tu_9", content: "ok" }] }],
+    }, {
+      wireFormatHint: "anthropic",
+      headers: { "anthropic-beta": "message-threads-2026-08-12" },
+    });
+
+    const legacyDeltaSession = {
+      id: "legacy-cc-delta",
+      title: "First question",
+      startedAt: Date.now() - 5000,
+      lastActivityAt: Date.now(),
+      turns: [
+        {
+          id: "t1",
+          turnNumber: 1,
+          timestamp: Date.now() - 5000,
+          inFlight: false,
+          provider: "anthropic-native",
+          model: "claude-opus-5-5",
+          wireFormat: "anthropic",
+          payloadSource: "outbound",
+          requestMetadata: t1Parsed.requestMetadata,
+          settingsSnapshot: t1Parsed.settingsSnapshot,
+          settingsFingerprint: t1Parsed.settingsFingerprint,
+          blocks: t1Parsed.blocks,
+          responseBlocks: [{
+            id: "resp-0",
+            index: 0,
+            section: "response",
+            sectionIndex: 0,
+            kind: "tool-call",
+            role: "assistant",
+            label: "Tool Call: Bash",
+            toolName: "Bash",
+            toolCallId: "tu_9",
+            text: '{"command":"pwd"}',
+            preview: "Bash({\"command\":\"pwd\"})",
+            estimatedTokens: 12,
+            cumulativeEstimatedTokens: 12,
+            contentHash: "resp-hash-1",
+            wireHash: "resp-hash-1",
+          }],
+          totalEstimatedTokens: t1Parsed.totalEstimatedTokens,
+          divergence: { status: "first", sharedPrefixBlocks: 0, parentTotalBlocks: 0, overlapRatio: 1 },
+          cacheCutoff: { cachedTokens: 0, confidence: "none", breakpointBlockIndices: [] },
+          tree: { parentTurnId: null, branchId: "main", branchDepth: 0, isBranchPoint: false },
+        },
+        {
+          id: "t2",
+          turnNumber: 2,
+          timestamp: Date.now() - 1000,
+          inFlight: false,
+          provider: "anthropic-native",
+          model: "claude-opus-5-5",
+          wireFormat: "anthropic",
+          payloadSource: "outbound",
+          requestMetadata: t2Parsed.requestMetadata,
+          settingsSnapshot: t2Parsed.settingsSnapshot,
+          settingsFingerprint: t2Parsed.settingsFingerprint,
+          blocks: t2Parsed.blocks,
+          totalEstimatedTokens: t2Parsed.totalEstimatedTokens,
+          divergence: { status: "diverged", reason: "tools-changed", sharedPrefixBlocks: 0, parentTotalBlocks: 4, overlapRatio: 0 },
+          cacheCutoff: { cachedTokens: 0, confidence: "none", breakpointBlockIndices: [] },
+          tree: { parentTurnId: "t1", branchId: "branch-1", branchDepth: 1, isBranchPoint: true },
+        },
+      ],
+    };
+    writeFileSync(join(sessDir, "legacy-cc-delta.json"), JSON.stringify(legacyDeltaSession), "utf8");
+
+    resetSessionInspectorForTests();
+    const repaired = getCapturedSessionDetail("legacy-cc-delta");
+    expect(repaired?.selectedTurn?.id).toBe("t2");
+    expect(repaired?.selectedTurn?.continuation?.mode).toBe("inferred-delta");
+    expect(repaired?.selectedTurn?.blocks.map(b => b.kind)).toEqual([
+      "tool-definitions",
+      "system",
+      "system",
+      "user",
+      "tool-call",
+      "tool-result",
+    ]);
+    expect(repaired?.selectedTurn?.blocks[5]?.toolName).toBe("Bash");
+    expect(repaired?.selectedTurn?.divergence.status).toBe("append-only");
+    expect(repaired?.selectedTurn?.tree.branchId).toBe("main");
+  });
 });

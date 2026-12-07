@@ -64,7 +64,7 @@ function defaultCollapsedForTurn(turn: CapturedTurn): Set<string> {
     ? turn.divergence.firstDivergentBlockIndex
     : undefined;
   for (const blk of turn.blocks) {
-    if (blk.kind === "tool-definitions" && (blk.toolCount ?? 0) > 4 && blk.index !== divIdx) {
+    if ((blk.kind === "tool-definitions" && (blk.toolCount ?? 0) > 4 && blk.index !== divIdx) || blk.volatileHeader) {
       initialCollapsed.add(blk.id);
     }
   }
