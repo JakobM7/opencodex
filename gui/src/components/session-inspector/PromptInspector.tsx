@@ -1,4 +1,4 @@
-import { useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { useI18n } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { IconAlert, IconChevron } from "../../icons";
@@ -7,6 +7,15 @@ import type { CapturedTurn, PromptBlock, PromptToolDefinition } from "./api";
 import { DEFAULT_SESSION_FORMATTING, type SessionFormattingOptions } from "./formatting";
 import { MarkdownBlockBody } from "./MarkdownBlockBody";
 import { highlightCode } from "./syntax-highlight";
+
+interface StickyScopeItem {
+  id: string;
+  kind: "block" | "xml";
+  label: string;
+  role?: string;
+  colorIdx?: string;
+  hint?: string;
+}
 
 interface PromptInspectorProps {
   turn: CapturedTurn;
@@ -242,7 +251,7 @@ function BlockBody({
 
   return (
     <div className="flex flex-col gap-2">
-      <MarkdownBlockBody text={shown} headings={block.headings} formatting={formatting} />
+      <MarkdownBlockBody text={shown} headings={block.headings} formatting={formatting} blockId={block.id} />
       {isLong && (
         <button type="button" className="si-mini-btn self-start" onClick={() => setShowFull(true)}>
           {t("sessions.showFullContent", { chars: text.length })}
@@ -265,6 +274,80 @@ export function PromptInspector({
   const [metaOpen, setMetaOpen] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
+  const [stickyScopes, setStickyScopes] = useState<StickyScopeItem[]>([]);
+  const lastScopeSigRef = useRef("");
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const computeScopes = () => {
+      const containerTop = container.getBoundingClientRect().top;
+      const elements = container.querySelectorAll<HTMLElement>("[data-si-scope-kind]");
+      const active: StickyScopeItem[] = [];
+      for (const el of elements) {
+        const rect = el.getBoundingClientRect();
+        // Only show a scope once its opening header/tag is clipped above the viewport top while we're still inside it
+        if (rect.top < containerTop - 6 && rect.bottom > containerTop + 34) {
+          const kind = el.dataset.siScopeKind === "xml" ? "xml" : "block";
+          const id = el.dataset.siScopeId ?? el.id;
+          const label = el.dataset.siScopeLabel ?? "";
+          if (id && label) {
+            active.push({
+              id,
+              kind,
+              label,
+              role: el.dataset.siScopeRole,
+              colorIdx: el.dataset.siScopeColor,
+              hint: el.dataset.siScopeHint,
+            });
+          }
+        }
+      }
+      const sig = active.map(s => `${s.id}:${s.hint ?? ""}`).join("|");
+      if (sig !== lastScopeSigRef.current) {
+        lastScopeSigRef.current = sig;
+        setStickyScopes(active);
+      }
+    };
+
+    computeScopes();
+    let raf = 0;
+    const onScroll = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        computeScopes();
+      });
+    };
+    container.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      container.removeEventListener("scroll", onScroll);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [scrollContainerRef, turn, collapsedBlocks, formatting]);
+
+  const jumpToScope = (scopeId: string) => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      onJumpToAnchor(scopeId);
+      return;
+    }
+    let target: HTMLElement | null;
+    try {
+      target = container.querySelector<HTMLElement>(`#${CSS.escape(scopeId)}`);
+    } catch {
+      target = document.getElementById(scopeId);
+    }
+    if (target) {
+      const containerTop = container.getBoundingClientRect().top;
+      const targetTop = target.getBoundingClientRect().top;
+      const offsetTop = Math.max(0, targetTop - containerTop + container.scrollTop - 36);
+      container.scrollTo({ top: offsetTop, behavior: "smooth" });
+    } else {
+      onJumpToAnchor(scopeId);
+    }
+  };
 
   const cachedTokens = turn.cacheCutoff.cachedTokens;
   const hitPct = turn.cacheCutoff.hitRate !== undefined ? Math.round(turn.cacheCutoff.hitRate * 100) : null;
@@ -448,9 +531,38 @@ export function PromptInspector({
         )}
       </div>
 
-      {/* Main Scrollable Prompt Document */}
-      <div ref={scrollContainerRef} className="si-col-scroll si-prompt-scroll">
-        <div className="si-blocks-flow">
+      {/* Main Scrollable Prompt Document with IDE-style Sticky Scope Breadcrumb */}
+      <div className="si-prompt-viewport">
+        {stickyScopes.length > 0 && (
+          <nav className="si-sticky-scope" aria-label={t("sessions.stickyScopeLabel")}>
+            {stickyScopes.map((scope, idx) => (
+              <span key={scope.id} className="si-sticky-item">
+                {idx > 0 && <span className="si-sticky-sep" aria-hidden>›</span>}
+                <button
+                  type="button"
+                  onClick={() => jumpToScope(scope.id)}
+                  className={cn(
+                    "si-sticky-crumb",
+                    scope.kind === "xml" && "si-sticky-crumb--xml",
+                    scope.kind === "xml" && scope.colorIdx !== undefined && `si-xml-c${scope.colorIdx}`,
+                  )}
+                  title={scope.hint ? `${scope.label} · ${scope.hint}` : scope.label}
+                >
+                  {scope.kind === "block" && scope.role && (
+                    <span className={cn("si-outline-dot", `si-outline-dot--${scope.role}`)} aria-hidden />
+                  )}
+                  <span className={scope.kind === "xml" ? "si-sticky-tag" : "si-sticky-block-label"}>
+                    {scope.label}
+                  </span>
+                  {scope.hint && <span className="si-sticky-hint">{scope.hint}</span>}
+                </button>
+              </span>
+            ))}
+          </nav>
+        )}
+
+        <div ref={scrollContainerRef} className="si-col-scroll si-prompt-scroll">
+          <div className="si-blocks-flow">
           {turn.blocks.map(block => {
             const isCollapsed = collapsedBlocks.has(block.id);
             const isDivergent = divergentIdx === block.index;
@@ -461,6 +573,10 @@ export function PromptInspector({
                 <article
                   id={block.id}
                   data-si-anchor={block.id}
+                  data-si-scope-kind="block"
+                  data-si-scope-id={block.id}
+                  data-si-scope-label={block.label}
+                  data-si-scope-role={block.kind}
                   className={cn(
                     "si-block",
                     `si-block--${block.kind}`,
@@ -563,6 +679,10 @@ export function PromptInspector({
                     <article
                       id={block.id}
                       data-si-anchor={block.id}
+                      data-si-scope-kind="block"
+                      data-si-scope-id={block.id}
+                      data-si-scope-label={block.label}
+                      data-si-scope-role={block.kind}
                       className={cn(
                         "si-block si-block--response",
                         `si-block--${block.kind}`,
@@ -604,6 +724,7 @@ export function PromptInspector({
               })}
             </>
           )}
+        </div>
         </div>
       </div>
     </section>

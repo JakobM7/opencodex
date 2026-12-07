@@ -15,7 +15,17 @@ export type MarkdownSegment =
   | { kind: "hr" }
   | { kind: "xml-tag"; text: string; tagName: string; colorIdx: number; anchorId?: string }
   | { kind: "xml-inline-pair"; tagName: string; attrs: string; innerText: string; colorIdx: number; anchorId?: string }
-  | { kind: "xml-block"; tagName: string; attrs: string; innerText: string; innerOffset: number; colorIdx: number; anchorId?: string }
+  | {
+    kind: "xml-block";
+    tagName: string;
+    attrs: string;
+    innerText: string;
+    innerOffset: number;
+    innerLineOffsets?: number[];
+    hint?: string;
+    colorIdx: number;
+    anchorId?: string;
+  }
   | { kind: "code"; lang?: string; text: string }
   | { kind: "blockquote"; innerText: string }
   | { kind: "table"; headers: string[]; alignments: TableAlign[]; rows: string[][] }
@@ -43,22 +53,47 @@ export function decodeXmlEntities(text: string): string {
     .replace(/&amp;|&#38;/gi, "&");
 }
 
-function splitLinesWithOffsets(text: string, baseOffset: number): Array<{ text: string; offset: number; rawLen: number }> {
+function splitLinesWithOffsets(
+  text: string,
+  baseOffset: number,
+  explicitLineOffsets?: readonly number[],
+): Array<{ text: string; offset: number; rawLen: number }> {
   const out: Array<{ text: string; offset: number; rawLen: number }> = [];
   let pos = 0;
+  let lineIdx = 0;
   while (pos <= text.length) {
     const nl = text.indexOf("\n", pos);
     if (nl === -1) {
-      out.push({ text: text.slice(pos), offset: baseOffset + pos, rawLen: text.length - pos });
+      out.push({
+        text: text.slice(pos),
+        offset: explicitLineOffsets?.[lineIdx] ?? (baseOffset + pos),
+        rawLen: text.length - pos,
+      });
       break;
     }
     const rawLine = text.slice(pos, nl);
     const clean = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    out.push({ text: clean, offset: baseOffset + pos, rawLen: nl - pos + 1 });
+    out.push({
+      text: clean,
+      offset: explicitLineOffsets?.[lineIdx] ?? (baseOffset + pos),
+      rawLen: nl - pos + 1,
+    });
     pos = nl + 1;
+    lineIdx++;
     if (pos === text.length) break;
   }
   return out;
+}
+
+function peekInnerXmlHint(lines: readonly string[]): string | undefined {
+  for (let i = 0; i < Math.min(lines.length, 3); i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const m = /^<(?:name|id|title)>([^<\n]{1,64})<\/(?:name|id|title)>\s*$/i.exec(trimmed);
+    if (m) return decodeXmlEntities(m[1]!.trim());
+    break;
+  }
+  return undefined;
 }
 
 function dedentCommon(lines: string[]): string {
@@ -267,8 +302,9 @@ export function parseMarkdownSegments(
   options: SessionFormattingOptions,
   baseOffset = 0,
   depth = 0,
+  explicitLineOffsets?: readonly number[],
 ): MarkdownSegment[] {
-  const lines = splitLinesWithOffsets(text, baseOffset);
+  const lines = splitLinesWithOffsets(text, baseOffset, explicitLineOffsets);
   const segments: MarkdownSegment[] = [];
   let i = 0;
 
@@ -327,19 +363,30 @@ export function parseMarkdownSegments(
           const closeIdx = findMatchingClosingTag(lines, i + 1, xmlOpen.tagName);
           if (closeIdx > i) {
             const innerLines: string[] = [];
-            if (xmlOpen.afterOpen.trim()) innerLines.push(xmlOpen.afterOpen);
+            const innerLineOffsets: number[] = [];
+            if (xmlOpen.afterOpen.trim()) {
+              innerLines.push(xmlOpen.afterOpen);
+              innerLineOffsets.push(entry.offset);
+            }
             for (let k = i + 1; k < closeIdx; k++) {
               innerLines.push(lines[k]!.text);
+              innerLineOffsets.push(lines[k]!.offset);
             }
             const closeLineBeforeTag = endsWithClosingTag(lines[closeIdx]!.text, xmlOpen.tagName).before;
-            if (closeLineBeforeTag.trim()) innerLines.push(closeLineBeforeTag);
-            const innerOffset = i + 1 < lines.length ? lines[i + 1]!.offset : entry.offset;
+            if (closeLineBeforeTag.trim()) {
+              innerLines.push(closeLineBeforeTag);
+              innerLineOffsets.push(lines[closeIdx]!.offset);
+            }
+            const innerOffset = innerLineOffsets[0] ?? entry.offset;
+            const hint = peekInnerXmlHint(innerLines);
             segments.push({
               kind: "xml-block",
               tagName: xmlOpen.tagName,
               attrs: xmlOpen.attrs,
               innerText: dedentCommon(innerLines),
               innerOffset,
+              innerLineOffsets,
+              ...(hint ? { hint } : {}),
               colorIdx: xmlTagColorIndex(xmlOpen.tagName),
               anchorId: headingByOffset.get(entry.offset),
             });

@@ -4725,6 +4725,7 @@ export const ko: Record<TKey, string> = {
   "sessions.responseSectionLabel": "모델 응답 ({count})",
   "sessions.responseOutputBadge": "응답",
   "sessions.jumpToResponse": "응답으로 이동",
+  "sessions.stickyScopeLabel": "현재 섹션 계층",
   "sessions.settingsTitle": "세션 캡처 설정",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

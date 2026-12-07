@@ -4689,6 +4689,7 @@ export const zhTW: Record<TKey, string> = {
   "sessions.responseSectionLabel": "模型回覆 ({count})",
   "sessions.responseOutputBadge": "輸出",
   "sessions.jumpToResponse": "跳至回覆",
+  "sessions.stickyScopeLabel": "目前區塊層級",
   "sessions.settingsTitle": "工作階段擷取設定",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

@@ -38,6 +38,10 @@ export interface PromptSectionHeading {
   title: string;
   charOffset: number;
   estimatedTokens: number;
+  /** Bare tag name when this outline node corresponds to an XML tag block (e.g. `skill`). */
+  xmlTagName?: string;
+  /** Nesting depth for hierarchical indentation in the outline (0 = top-level). */
+  depth?: number;
 }
 
 export interface PromptToolDefinition {

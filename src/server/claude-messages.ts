@@ -7,6 +7,7 @@ import { clientFacingModelLabel, clientFacingModelText } from "../lib/error-dest
 import { classifyUpstreamCondition } from "../lib/upstream-condition";
 import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
 import { recordLocalFailureDetail, type FailureDetail } from "./request-log-failure-detail";
+import { recordSessionInspectorPayload, wrapSessionInspectorResponse } from "../session-inspector/request-log-hook";
 /**
  * Anthropic Messages inbound (/v1/messages + /v1/messages/count_tokens) for Claude Code.
  *
@@ -393,6 +394,17 @@ async function anthropicNativePassthrough(
   headers.set("content-type", "application/json");
 
   const reserveKey = callerSubscriptionObservationKey(config, headers);
+  if (pathname === "/v1/messages") {
+    recordSessionInspectorPayload(logCtx, {
+      body,
+      headers,
+      endpointUrl: `${base}${pathname}`,
+      provider: "anthropic-native",
+      model,
+      wireFormatHint: "anthropic",
+      payloadSource: "outbound",
+    });
+  }
   const result = await fetchWithHeaderDeadline(
     `${base}${pathname}${search}`,
     { method: "POST", headers, body: JSON.stringify(body) },
@@ -419,7 +431,7 @@ async function anthropicNativePassthrough(
   const bodyGuard = resolvePassthroughBodyGuard(config, req.signal);
   if (upstream.ok && contentType.includes("text/event-stream") && upstream.body) {
     const frames = new MessagesSseFrameContext();
-    return new Response(tapAnthropicSseForLog(upstream.body, logCtx, finalize, bodyGuard, frames, createMessagesSseErrorFilter(frames)), {
+    return wrapSessionInspectorResponse(logCtx, new Response(tapAnthropicSseForLog(upstream.body, logCtx, finalize, bodyGuard, frames, createMessagesSseErrorFilter(frames)), {
       status: upstream.status,
       headers: {
         ...rateLimitHeaders,
@@ -427,7 +439,7 @@ async function anthropicNativePassthrough(
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
       },
-    });
+    }), "anthropic");
   }
   // Non-stream (count_tokens, errors, stream:false): relay verbatim under the same
   // idle/size bounds — headers are NOT yet sent here, so real statuses are available.
@@ -472,10 +484,10 @@ async function anthropicNativePassthrough(
   }
   finalize(upstream.status, { closeReason: "non_stream" });
   const retryAfter = formatClientRetryAfter(upstream.headers.get("retry-after"));
-  if (upstream.ok) return new Response(text, {
+  if (upstream.ok) return wrapSessionInspectorResponse(logCtx, new Response(text, {
     status: upstream.status,
     headers: { ...rateLimitHeaders, "Content-Type": messagesSuccessContentType(upstream.headers), ...(retryAfter ? { "Retry-After": retryAfter } : {}) },
-  });
+  }), "anthropic");
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { /* non-JSON errors keep original recognition evidence */ }
   const error = isRec(parsed) && isRec(parsed.error) ? parsed.error : isRec(parsed) ? parsed : {};

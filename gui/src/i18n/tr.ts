@@ -4726,6 +4726,7 @@ export const tr: Record<TKey, string> = {
   "sessions.responseSectionLabel": "Model yanıtı ({count})",
   "sessions.responseOutputBadge": "Çıktı",
   "sessions.jumpToResponse": "Yanıta git",
+  "sessions.stickyScopeLabel": "Mevcut bölüm hiyerarşisi",
   "sessions.settingsTitle": "Oturum kayıt ayarları",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

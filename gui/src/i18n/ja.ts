@@ -4725,6 +4725,7 @@ export const ja: Record<TKey, string> = {
   "sessions.responseSectionLabel": "モデル応答 ({count})",
   "sessions.responseOutputBadge": "出力",
   "sessions.jumpToResponse": "応答へ移動",
+  "sessions.stickyScopeLabel": "現在のセクション階層",
   "sessions.settingsTitle": "セッション記録設定",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

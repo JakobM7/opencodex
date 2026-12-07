@@ -294,9 +294,12 @@ describe("Sessions page", () => {
     expect(pre?.querySelector(".si-tok-kw")?.textContent).toBe("const");
     expect(pre?.querySelector(".si-tok-str")?.textContent).toBe('"pwd"');
 
-    // Paired XML tags share one color class and decode &apos;
-    const skillBlock = host.querySelector(".si-xml-block");
+    // Paired XML tags share one color class, expose sticky scope metadata, and decode &apos;
+    const skillBlock = host.querySelector<HTMLElement>(".si-xml-block");
     expect(skillBlock).not.toBeNull();
+    expect(skillBlock?.dataset.siScopeKind).toBe("xml");
+    expect(skillBlock?.dataset.siScopeLabel).toBe("<skill>");
+    expect(skillBlock?.dataset.siScopeHint).toBe("audit-workbench-corrector");
     expect(skillBlock?.querySelector(".si-xml-block-head .si-xml-tag-label")?.textContent).toBe("<skill>");
     expect(skillBlock?.querySelector(".si-xml-block-foot .si-xml-tag-label")?.textContent).toBe("</skill>");
     const pairRows = [...(skillBlock?.querySelectorAll(".si-xml-pair-row") ?? [])];

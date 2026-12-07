@@ -4695,6 +4695,7 @@ export const vi: Record<TKey, string> = {
   "sessions.responseSectionLabel": "Phản hồi của mô hình ({count})",
   "sessions.responseOutputBadge": "Đầu ra",
   "sessions.jumpToResponse": "Tới phản hồi",
+  "sessions.stickyScopeLabel": "Phân cấp phần hiện tại",
   "sessions.settingsTitle": "Cài đặt ghi phiên",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

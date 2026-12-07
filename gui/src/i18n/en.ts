@@ -4737,6 +4737,7 @@ export const en = {
   "sessions.responseSectionLabel": "Model response ({count})",
   "sessions.responseOutputBadge": "Output",
   "sessions.jumpToResponse": "Jump to response",
+  "sessions.stickyScopeLabel": "Current section hierarchy",
   "sessions.settingsTitle": "Session capture settings",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

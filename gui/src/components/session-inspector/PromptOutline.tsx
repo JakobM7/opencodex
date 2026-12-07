@@ -3,7 +3,71 @@ import { useI18n } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { IconChevron } from "../../icons";
 import { cn } from "@/lib/utils";
-import type { CapturedTurn } from "./api";
+import type { CapturedTurn, PromptSectionHeading } from "./api";
+import { xmlTagColorIndex } from "./markdown-parser";
+
+function resolveOutlineXmlMeta(heading: PromptSectionHeading): { tagName: string; hint?: string } | null {
+  if (heading.xmlTagName) {
+    const prefix = `<${heading.xmlTagName}>`;
+    const rest = heading.title.startsWith(prefix) ? heading.title.slice(prefix.length).replace(/^\s*·\s*/, "").trim() : "";
+    return { tagName: heading.xmlTagName, ...(rest ? { hint: rest } : {}) };
+  }
+  const m = /^<([A-Za-z][A-Za-z0-9_.:-]*)>(?:\s*·\s*(.+))?$/.exec(heading.title.trim());
+  if (!m) return null;
+  return { tagName: m[1]!, ...(m[2]?.trim() ? { hint: m[2]!.trim() } : {}) };
+}
+
+function OutlineHeadingRow({
+  heading,
+  blockId,
+  activeAnchorId,
+  locale,
+  onJumpToAnchor,
+}: {
+  heading: PromptSectionHeading;
+  blockId: string;
+  activeAnchorId: string | null;
+  locale: string;
+  onJumpToAnchor: (anchorId: string, parentBlockId?: string) => void;
+}) {
+  const xml = resolveOutlineXmlMeta(heading);
+  const depth = Math.min(4, heading.depth ?? Math.max(0, heading.level - 1));
+  const colorIdx = xml ? xmlTagColorIndex(xml.tagName) : undefined;
+  const indentPx = 6 + depth * 12;
+
+  return (
+    <li>
+      <button
+        type="button"
+        className={cn(
+          "si-outline-sublink",
+          xml && "si-outline-sublink--xml",
+          colorIdx !== undefined && `si-xml-c${colorIdx}`,
+          activeAnchorId === heading.id && "si-outline-sublink--active",
+        )}
+        style={{ paddingLeft: `${indentPx}px` }}
+        onClick={() => onJumpToAnchor(heading.id, blockId)}
+        title={heading.title}
+      >
+        <span className="si-outline-sublink-main">
+          {depth > 0 && <span className="si-outline-nest-branch" aria-hidden />}
+          {xml ? (
+            <>
+              <span className="si-outline-xml-bar" aria-hidden />
+              <code className="si-outline-xml-tag">{`<${xml.tagName}>`}</code>
+              {xml.hint && <span className="si-outline-xml-hint">{xml.hint}</span>}
+            </>
+          ) : (
+            <span className={cn("truncate", heading.level === 1 && "font-medium")}>{heading.title}</span>
+          )}
+        </span>
+        {heading.estimatedTokens > 0 && (
+          <span className="si-outline-tok">{formatTokens(heading.estimatedTokens, locale)}</span>
+        )}
+      </button>
+    </li>
+  );
+}
 
 interface PromptOutlineProps {
   turn: CapturedTurn;
@@ -156,23 +220,14 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                 {hasHeadings && !isGroupCollapsed && (
                   <ul className="si-outline-sublist">
                     {block.headings!.map(heading => (
-                      <li key={heading.id}>
-                        <button
-                          type="button"
-                          className={cn(
-                            "si-outline-sublink",
-                            `si-outline-lvl-${heading.level}`,
-                            activeAnchorId === heading.id && "si-outline-sublink--active",
-                          )}
-                          onClick={() => onJumpToAnchor(heading.id, block.id)}
-                          title={heading.title}
-                        >
-                          <span className="truncate">{heading.title}</span>
-                          {heading.estimatedTokens > 0 && (
-                            <span className="si-outline-tok">{formatTokens(heading.estimatedTokens, locale)}</span>
-                          )}
-                        </button>
-                      </li>
+                      <OutlineHeadingRow
+                        key={heading.id}
+                        heading={heading}
+                        blockId={block.id}
+                        activeAnchorId={activeAnchorId}
+                        locale={locale}
+                        onJumpToAnchor={onJumpToAnchor}
+                      />
                     ))}
                   </ul>
                 )}
@@ -262,23 +317,14 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                 {hasHeadings && !isGroupCollapsed && (
                   <ul className="si-outline-sublist">
                     {block.headings!.map(heading => (
-                      <li key={heading.id}>
-                        <button
-                          type="button"
-                          className={cn(
-                            "si-outline-sublink",
-                            `si-outline-lvl-${heading.level}`,
-                            activeAnchorId === heading.id && "si-outline-sublink--active",
-                          )}
-                          onClick={() => onJumpToAnchor(heading.id, block.id)}
-                          title={heading.title}
-                        >
-                          <span className="truncate">{heading.title}</span>
-                          {heading.estimatedTokens > 0 && (
-                            <span className="si-outline-tok">{formatTokens(heading.estimatedTokens, locale)}</span>
-                          )}
-                        </button>
-                      </li>
+                      <OutlineHeadingRow
+                        key={heading.id}
+                        heading={heading}
+                        blockId={block.id}
+                        activeAnchorId={activeAnchorId}
+                        locale={locale}
+                        onJumpToAnchor={onJumpToAnchor}
+                      />
                     ))}
                   </ul>
                 )}

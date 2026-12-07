@@ -4703,6 +4703,7 @@ export const de: Record<TKey, string> = {
   "sessions.responseSectionLabel": "Modellantwort ({count})",
   "sessions.responseOutputBadge": "Antwort",
   "sessions.jumpToResponse": "Zur Antwort",
+  "sessions.stickyScopeLabel": "Aktuelle Block-Hierarchie",
   "sessions.settingsTitle": "Session-Aufzeichnung",
   "sessions.settingsSubtitle": "Optionale lokale Aufzeichnung speichert unverschlüsselte Prompts für diese Instanz, um Kontext, Tools und Prompt-Caching transparent zu prüfen.",
   "sessions.storageSummary": "{sessions} Sessions · {size}",

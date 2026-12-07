@@ -414,4 +414,36 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     expect(chatBlocks.map(b => b.kind)).toEqual(["thinking", "assistant", "tool-call"]);
     expect(chatBlocks[2]?.toolName).toBe("search");
   });
+
+  test("extracts nested XML tag hierarchy with skill name hints and exact offsets", () => {
+    const body = {
+      model: "claude-sonnet-4-6",
+      system: [
+        "Intro guidance for agent.\n",
+        "<available_skills>",
+        "  <skill>",
+        "    <name>audit-workbench-corrector</name>",
+        "    <description>Check corrector quality in real Pi sessions.</description>",
+        "    <location>I:\\Programming\\NBHarness\\SKILL.md</location>",
+        "  </skill>",
+        "  <skill>",
+        "    <name>benchmark-nbharness-ui-input</name>",
+        "    <description>Measure UI input responsiveness.</description>",
+        "  </skill>",
+        "</available_skills>",
+      ].join("\n"),
+      messages: [{ role: "user", content: "Hi" }],
+    };
+    const parsed = parsePromptPayload(body, { wireFormatHint: "anthropic" });
+    const sysHeadings = parsed.blocks[0]?.headings ?? [];
+    expect(sysHeadings.length).toBe(3);
+    expect(sysHeadings[0]?.xmlTagName).toBe("available_skills");
+    expect(sysHeadings[0]?.depth).toBe(0);
+    expect(sysHeadings[1]?.xmlTagName).toBe("skill");
+    expect(sysHeadings[1]?.depth).toBe(1);
+    expect(sysHeadings[1]?.title).toBe("<skill> · audit-workbench-corrector");
+    expect(sysHeadings[2]?.xmlTagName).toBe("skill");
+    expect(sysHeadings[2]?.depth).toBe(1);
+    expect(sysHeadings[2]?.title).toBe("<skill> · benchmark-nbharness-ui-input");
+  });
 });

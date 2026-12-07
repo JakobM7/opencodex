@@ -22,7 +22,7 @@ import type {
 
 const MAX_BLOCK_TEXT_CHARS = 256_000;
 const MAX_RAW_DATA_CHARS = 64_000;
-const MAX_HEADINGS_PER_BLOCK = 60;
+const MAX_HEADINGS_PER_BLOCK = 96;
 const PREVIEW_MAX_CHARS = 120;
 
 type Rec = Record<string, unknown>;
@@ -88,63 +88,125 @@ function makePreview(text: string | undefined, fallback: string): string {
   return clean.length > PREVIEW_MAX_CHARS ? `${clean.slice(0, PREVIEW_MAX_CHARS - 1)}…` : clean;
 }
 
+const IGNORED_HTML_TAGS = new Set([
+  "p", "br", "hr", "div", "span", "code", "pre", "ul", "ol", "li", "b", "i", "em", "strong", "a", "img",
+]);
+
+function peekXmlBlockHint(lines: readonly string[], startIdx: number): string | undefined {
+  for (let j = startIdx; j < Math.min(lines.length, startIdx + 3); j++) {
+    const trimmed = lines[j]!.trim();
+    if (!trimmed) continue;
+    const named = /^<(?:name|id|title)>([^<\n]{1,64})<\/(?:name|id|title)>\s*$/i.exec(trimmed);
+    if (named) return named[1]!.trim();
+    break;
+  }
+  return undefined;
+}
+
 /**
- * Extract markdown headings (#, ##, ###) and recognizable XML-like top sections
- * (e.g., `<system-reminder>`, `# AGENTS.md`) from long prompt blocks so the
- * right-hand outline can jump straight inside system prompts / AGENTS.md.
+ * Extract markdown headings (#, ##, ###) and nested XML-like tag blocks
+ * (e.g., `<available_skills>` -> `<skill>`, `<system-reminder>`, `# AGENTS.md`) from
+ * long prompt blocks so the right-hand outline shows true nesting hierarchy and matching tag colors.
  */
 export function extractHeadings(blockId: string, text: string, modelId?: string): PromptSectionHeading[] {
   if (!text || text.length < 180) return [];
   const headings: PromptSectionHeading[] = [];
-  const lines = text.split(/\r?\n/);
-  let inFence = false;
-  let offset = 0;
+  const rawLines: Array<{ text: string; offset: number; endOffset: number }> = [];
+  let pos = 0;
+  while (pos <= text.length) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) {
+      rawLines.push({ text: text.slice(pos), offset: pos, endOffset: text.length });
+      break;
+    }
+    const raw = text.slice(pos, nl);
+    rawLines.push({ text: raw.endsWith("\r") ? raw.slice(0, -1) : raw, offset: pos, endOffset: nl + 1 });
+    pos = nl + 1;
+    if (pos === text.length) break;
+  }
+  const plainLines = rawLines.map(r => r.text);
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
+  let inFence = false;
+  const xmlStack: Array<{ tag: string; headingIdx: number | null; startOffset: number }> = [];
+  const spanEndByHeadingIdx = new Map<number, number>();
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const entry = rawLines[i]!;
+    const trimmed = entry.text.trim();
     if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
       inFence = !inFence;
-      offset += line.length + 1;
       continue;
     }
-    if (!inFence) {
-      const mdMatch = /^(#{1,3})\s+(.+?)\s*#*\s*$/.exec(trimmed);
-      if (mdMatch) {
-        const level = mdMatch[1]!.length as 1 | 2 | 3;
-        const title = mdMatch[2]!.trim().slice(0, 96);
-        if (title) {
-          headings.push({
-            id: `${blockId}-h-${headings.length}`,
-            level,
-            title,
-            charOffset: offset,
-            estimatedTokens: 0,
-          });
-        }
-      } else if (/^<([a-zA-Z][\w:-]{2,36})(?:\s[^>]*)?>$/.test(trimmed) && !trimmed.startsWith("</")) {
-        const tagMatch = /^<([a-zA-Z][\w:-]{2,36})/.exec(trimmed);
-        const tagName = tagMatch?.[1];
-        if (tagName && !["p", "br", "hr", "div", "span", "code", "pre", "ul", "ol", "li", "b", "i", "em", "strong", "a", "img"].includes(tagName.toLowerCase())) {
-          headings.push({
-            id: `${blockId}-h-${headings.length}`,
-            level: 2,
-            title: `<${tagName}>`,
-            charOffset: offset,
-            estimatedTokens: 0,
-          });
+    if (inFence || !trimmed) continue;
+
+    // Closing XML tag line: pop stack and record span end for accurate token estimate
+    const closeOnly = /^<\/([a-zA-Z][\w:.-]{1,40})\s*>$/.exec(trimmed);
+    if (closeOnly) {
+      const closeName = closeOnly[1]!;
+      for (let s = xmlStack.length - 1; s >= 0; s--) {
+        if (xmlStack[s]!.tag === closeName) {
+          const popped = xmlStack.splice(s);
+          for (const frame of popped) {
+            if (frame.headingIdx !== null) spanEndByHeadingIdx.set(frame.headingIdx, entry.endOffset);
+          }
+          break;
         }
       }
-      if (headings.length >= MAX_HEADINGS_PER_BLOCK) break;
+      continue;
     }
-    offset += line.length + 1;
+
+    const mdMatch = /^(#{1,3})\s+(.+?)\s*#*\s*$/.exec(trimmed);
+    if (mdMatch) {
+      const level = mdMatch[1]!.length as 1 | 2 | 3;
+      const title = mdMatch[2]!.trim().slice(0, 96);
+      if (title && headings.length < MAX_HEADINGS_PER_BLOCK) {
+        const baseDepth = xmlStack.length;
+        headings.push({
+          id: `${blockId}-h-${headings.length}`,
+          level,
+          title,
+          charOffset: entry.offset,
+          estimatedTokens: 0,
+          ...(baseDepth > 0 ? { depth: baseDepth + level - 1 } : {}),
+        });
+      }
+      continue;
+    }
+
+    // Opening multi-line XML tag (not self-closing and not closed on the same line)
+    const openMatch = /^<([a-zA-Z][\w:.-]{1,40})(?:\s[^<>]*?)?>$/.exec(trimmed);
+    if (openMatch && !trimmed.endsWith("/>")) {
+      const tagName = openMatch[1]!;
+      if (!IGNORED_HTML_TAGS.has(tagName.toLowerCase())) {
+        const depth = xmlStack.length;
+        let headingIdx: number | null = null;
+        if (headings.length < MAX_HEADINGS_PER_BLOCK) {
+          const hint = peekXmlBlockHint(plainLines, i + 1);
+          const title = hint ? `<${tagName}> · ${hint}` : `<${tagName}>`;
+          headingIdx = headings.length;
+          headings.push({
+            id: `${blockId}-h-${headingIdx}`,
+            level: Math.min(3, depth + 1) as 1 | 2 | 3,
+            title: title.slice(0, 96),
+            charOffset: entry.offset,
+            estimatedTokens: 0,
+            xmlTagName: tagName,
+            depth,
+          });
+        }
+        xmlStack.push({ tag: tagName, headingIdx, startOffset: entry.offset });
+      }
+    }
   }
 
-  // Fill section token estimates by distance to next heading.
+  // Fill section token estimates: use exact paired XML span when known, else distance to next sibling/heading
   for (let i = 0; i < headings.length; i++) {
     const start = headings[i]!.charOffset;
-    const end = i + 1 < headings.length ? headings[i + 1]!.charOffset : text.length;
-    headings[i]!.estimatedTokens = estimateTokens(text.slice(start, end), modelId);
+    const explicitEnd = spanEndByHeadingIdx.get(i);
+    const end = explicitEnd !== undefined
+      ? explicitEnd
+      : (i + 1 < headings.length ? headings[i + 1]!.charOffset : text.length);
+    headings[i]!.estimatedTokens = estimateTokens(text.slice(start, Math.max(start, end)), modelId);
   }
   return headings;
 }

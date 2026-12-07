@@ -16,6 +16,7 @@ export interface MarkdownBlockBodyProps {
   headings?: PromptSectionHeading[];
   formatting?: SessionFormattingOptions;
   compact?: boolean;
+  blockId?: string;
 }
 
 function isSafeLinkUrl(url: string): boolean {
@@ -187,33 +188,46 @@ function XmlBlockView({
   attrs,
   innerText,
   innerOffset,
+  innerLineOffsets,
+  hint,
   colorIdx,
   anchorId,
+  scopeId,
   headingByOffset,
   options,
   depth,
+  blockId,
 }: {
   tagName: string;
   attrs: string;
   innerText: string;
   innerOffset: number;
+  innerLineOffsets?: number[];
+  hint?: string;
   colorIdx: number;
   anchorId?: string;
+  scopeId: string;
   headingByOffset: ReadonlyMap<number, string>;
   options: SessionFormattingOptions;
   depth: number;
+  blockId?: string;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const childSegments = useMemo(
-    () => parseMarkdownSegments(innerText, headingByOffset, options, innerOffset, depth + 1),
-    [innerText, headingByOffset, options, innerOffset, depth],
+    () => parseMarkdownSegments(innerText, headingByOffset, options, innerOffset, depth + 1, innerLineOffsets),
+    [innerText, headingByOffset, options, innerOffset, depth, innerLineOffsets],
   );
   const lineCount = useMemo(() => innerText.split("\n").length, [innerText]);
 
   return (
     <div
-      id={anchorId}
+      id={anchorId ?? scopeId}
       data-si-anchor={anchorId}
+      data-si-scope-kind="xml"
+      data-si-scope-id={anchorId ?? scopeId}
+      data-si-scope-label={`<${tagName}>`}
+      data-si-scope-color={String(colorIdx)}
+      data-si-scope-hint={hint}
       className={cn("si-xml-block", `si-xml-c${colorIdx}`, collapsed && "si-xml-block--collapsed")}
     >
       <div className="si-xml-block-head">
@@ -228,6 +242,7 @@ function XmlBlockView({
         </button>
         {collapsed && (
           <>
+            {hint && <span className="si-xml-collapsed-hint">{hint}</span>}
             <span className="si-xml-collapsed-summary">… ({lineCount}) …</span>
             <code className="si-xml-tag-label">{`</${tagName}>`}</code>
           </>
@@ -242,6 +257,7 @@ function XmlBlockView({
               headingByOffset={headingByOffset}
               options={options}
               depth={depth + 1}
+              blockId={blockId}
               inXml
             />
           </div>
@@ -327,12 +343,14 @@ function SegmentList({
   headingByOffset,
   options,
   depth,
+  blockId,
   inXml,
 }: {
   segments: readonly MarkdownSegment[];
   headingByOffset: ReadonlyMap<number, string>;
   options: SessionFormattingOptions;
   depth: number;
+  blockId?: string;
   inXml?: boolean;
 }) {
   return (
@@ -384,6 +402,7 @@ function SegmentList({
           );
         }
         if (seg.kind === "xml-block") {
+          const scopeId = seg.anchorId ?? [blockId ?? "md", depth, seg.innerOffset, idx].join("-");
           return (
             <XmlBlockView
               key={idx}
@@ -391,11 +410,15 @@ function SegmentList({
               attrs={seg.attrs}
               innerText={seg.innerText}
               innerOffset={seg.innerOffset}
+              innerLineOffsets={seg.innerLineOffsets}
+              hint={seg.hint}
               colorIdx={seg.colorIdx}
               anchorId={seg.anchorId}
+              scopeId={scopeId}
               headingByOffset={headingByOffset}
               options={options}
               depth={depth}
+              blockId={blockId}
             />
           );
         }
@@ -494,6 +517,7 @@ export function MarkdownBlockBody({
   headings,
   formatting = DEFAULT_SESSION_FORMATTING,
   compact = false,
+  blockId,
 }: MarkdownBlockBodyProps) {
   const headingByOffset = useMemo(() => {
     const map = new Map<number, string>();
@@ -523,6 +547,7 @@ export function MarkdownBlockBody({
         headingByOffset={headingByOffset}
         options={formatting}
         depth={0}
+        blockId={blockId}
       />
     </div>
   );

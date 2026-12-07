@@ -4721,6 +4721,7 @@ export const es = {
   "sessions.responseSectionLabel": "Respuesta del modelo ({count})",
   "sessions.responseOutputBadge": "Salida",
   "sessions.jumpToResponse": "Ir a respuesta",
+  "sessions.stickyScopeLabel": "Jerarquía de sección actual",
   "sessions.settingsTitle": "Ajustes de captura de sesiones",
   "sessions.settingsSubtitle": "La captura local opcional guarda prompts sin cifrar enviados por OpenCodex para inspeccionar el contexto y el caché.",
   "sessions.storageSummary": "{sessions} sesiones · {size}",

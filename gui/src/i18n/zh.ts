@@ -4724,6 +4724,7 @@ export const zh: Record<TKey, string> = {
   "sessions.responseSectionLabel": "模型回复 ({count})",
   "sessions.responseOutputBadge": "输出",
   "sessions.jumpToResponse": "跳到回复",
+  "sessions.stickyScopeLabel": "当前区块层级",
   "sessions.settingsTitle": "会话捕获设置",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

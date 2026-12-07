@@ -4698,6 +4698,7 @@ export const pt: Record<TKey, string> = {
   "sessions.responseSectionLabel": "Resposta do modelo ({count})",
   "sessions.responseOutputBadge": "Saída",
   "sessions.jumpToResponse": "Ir para resposta",
+  "sessions.stickyScopeLabel": "Hierarquia da seção atual",
   "sessions.settingsTitle": "Configurações de captura de sessão",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",

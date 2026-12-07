@@ -4726,6 +4726,7 @@ export const ru: Record<TKey, string> = {
   "sessions.responseSectionLabel": "Ответ модели ({count})",
   "sessions.responseOutputBadge": "Ответ",
   "sessions.jumpToResponse": "К ответу",
+  "sessions.stickyScopeLabel": "Текущая иерархия блоков",
   "sessions.settingsTitle": "Настройки записи сессий",
   "sessions.settingsSubtitle": "Opt-in local capture records unencrypted prompts sent through OpenCodex so you can inspect full context and prompt caching.",
   "sessions.storageSummary": "{sessions} sessions · {size}",
