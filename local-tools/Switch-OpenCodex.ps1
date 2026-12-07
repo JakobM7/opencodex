@@ -4,6 +4,7 @@ param([ValidateSet('Dev', 'Stable', 'Status')][string]$Action = 'Status')
 $ErrorActionPreference = 'Stop'
 $stableState = Join-Path $env:USERPROFILE '.opencodex'
 $legacyDevState = Join-Path $env:LOCALAPPDATA 'OpenCodex-dev\10100'
+$activeInstanceFile = Join-Path $env:LOCALAPPDATA 'OpenCodex-dev\active-instance'
 $sharedConfig = Join-Path $stableState 'config.json'
 $repo = Split-Path -Parent $PSScriptRoot
 $bun = Join-Path $repo 'node_modules\bun\bin\bun.exe'
@@ -92,6 +93,12 @@ function Get-StableTask {
     return $task
 }
 
+function Set-ActiveInstance([string]$Name) {
+    $dir = Split-Path -Parent $activeInstanceFile
+    if (!(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Set-Content -LiteralPath $activeInstanceFile -Value $Name -NoNewline -Encoding ASCII
+}
+
 function Set-SharedEnvironment {
     $state = Get-Content -LiteralPath (Join-Path $stableState 'service-state.json') -Raw | ConvertFrom-Json
     if ($state.opencodexHome -ne $stableState -or $state.cliPath -ne $stableEntry -or
@@ -101,6 +108,7 @@ function Set-SharedEnvironment {
     $env:OPENCODEX_HOME = $state.opencodexHome
     $env:CODEX_HOME = $state.codexHome
     $env:CODEX_SQLITE_HOME = $state.codexSqliteHome
+    $env:OCX_SERVICE = $null
     $env:OCX_SERVICE_MANAGED = $null
     $env:OCX_WINDOWS_WRAPPER_PROTOCOL = $null
 }
@@ -181,7 +189,11 @@ try {
         Wait-PortState 'Stable'
         $current = Get-PortState
     }
-    if ($current -eq $Action) { Write-Host "$Action laeuft bereits auf Port $port."; return }
+    if ($current -eq $Action) {
+        Set-ActiveInstance ($Action.ToLowerInvariant())
+        Write-Host "$Action laeuft bereits auf Port $port."
+        return
+    }
     if ($current -eq 'Starting') { throw "OpenCodex auf Port $port antwortet noch nicht. Warte kurz und waehle erneut." }
     if ($current -eq 'Unknown') { throw "Port $port ist durch einen unbekannten Prozess belegt (PID $(Get-ListenerOwner $port))." }
     if ($task.State -notin @('Ready', 'Running')) { throw 'Der installierte Stable-Dienst ist deaktiviert oder nicht startbereit.' }
@@ -225,14 +237,15 @@ try {
         Wait-PortState 'Free'
         if ($Action -eq 'Stable') {
             Start-Stable $stableClaudePort
+            Set-ActiveInstance 'stable'
             Write-Host "Stable laeuft auf Port $port."
             return
         }
-        $env:OCX_SERVICE = '1'
         $devProcess = Start-Process -FilePath $bun -WorkingDirectory $repo -ArgumentList @('run', ('"' + $entry + '"'), 'start', '--port', $port) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $stableState 'dev-switch.stdout.log') -RedirectStandardError $devLog
         try { $devStartTime = $devProcess.StartTime.ToUniversalTime().Ticks }
         catch { if (!$devProcess.HasExited) { throw } }
         Wait-PortState 'Dev' $interceptPort $devProcess
+        Set-ActiveInstance 'dev'
         Write-Host "Dev laeuft auf Port $port."
     } catch {
         if ($Action -eq 'Stable') { throw }
@@ -250,6 +263,7 @@ try {
                 $stableClaudePort = Confirm-SharedConfig $stableBun $stableEntry
             }
             Start-Stable $stableClaudePort
+            Set-ActiveInstance 'stable'
         } catch {
             throw "$failure Stable konnte nicht wiederhergestellt werden. $($_.Exception.Message)"
         }

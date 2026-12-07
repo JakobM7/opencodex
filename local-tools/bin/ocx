@@ -1,0 +1,8 @@
+#!/bin/sh
+basedir=$(dirname "$(echo "$0" | sed -e 's,\\,/,g')")
+bun="$basedir/../../node_modules/bun/bin/bun.exe"
+dispatch="$basedir/../ocx-dispatch.ts"
+if [ -x "$bun" ] && [ -f "$dispatch" ]; then
+  exec "$bun" "$dispatch" "$@"
+fi
+exec node "$APPDATA/npm/node_modules/@bitkyc08/opencodex/bin/ocx.mjs" "$@"
