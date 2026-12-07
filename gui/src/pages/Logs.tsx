@@ -825,26 +825,41 @@ export default function Logs({ apiBase }: { apiBase: string }) {
           {conversationTotals && (
             <div className="logs-conversation-totals m-0">
               <Notice tone="ok">
-                {t("logs.conversation.totals", {
-                  requests: conversationTotals.requests,
-                  tokens: formatTokens(conversationTotals.totalTokens, localeTag ?? locale),
-                  cost: formatEstimatedUsdValue(
-                    conversationTotals.estimatedCostUsd,
-                    t,
-                    localeTag,
-                    conversationTotals.priorityLowerBound,
-                  ),
-                })}
-                {" "}
-                <span className="muted">
-                  {t("logs.conversation.scope")}
-                  {(conversationTotals.unpricedRequests + conversationTotals.unmeteredRequests) > 0
-                    ? ` ${t("logs.conversation.excluded", {
-                      unpriced: conversationTotals.unpricedRequests,
-                      unmetered: conversationTotals.unmeteredRequests,
-                    })}`
-                    : ""}
-                </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {t("logs.conversation.totals", {
+                      requests: conversationTotals.requests,
+                      tokens: formatTokens(conversationTotals.totalTokens, localeTag ?? locale),
+                      cost: formatEstimatedUsdValue(
+                        conversationTotals.estimatedCostUsd,
+                        t,
+                        localeTag,
+                        conversationTotals.priorityLowerBound,
+                      ),
+                    })}
+                    {" "}
+                    <span className="muted">
+                      {t("logs.conversation.scope")}
+                      {(conversationTotals.unpricedRequests + conversationTotals.unmeteredRequests) > 0
+                        ? ` ${t("logs.conversation.excluded", {
+                          unpriced: conversationTotals.unpricedRequests,
+                          unmetered: conversationTotals.unmeteredRequests,
+                        })}`
+                        : ""}
+                    </span>
+                  </span>
+                  {conversationQuery && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm shrink-0"
+                      onClick={() => {
+                        window.location.hash = `#sessions?session=${encodeURIComponent(conversationQuery)}`;
+                      }}
+                    >
+                      {t("logs.detail.openInSessionInspector")}
+                    </button>
+                  )}
+                </div>
               </Notice>
             </div>
           )}
@@ -1078,6 +1093,10 @@ export default function Logs({ apiBase }: { apiBase: string }) {
             setFilters(prev => ({ ...prev, conversationId: id }));
             setDetail(null);
           }}
+          onOpenInSessionInspector={id => {
+            setDetail(null);
+            window.location.hash = `#sessions?session=${encodeURIComponent(id)}`;
+          }}
         />
       )}
       </div>
@@ -1097,7 +1116,7 @@ function useModalDialog(open: boolean) {
 }
 
 function LogDetailDialog({
-  detail, detailInfo, localeCode, localeTag, serverTimeZone, t, onClose, onFilterConversation,
+  detail, detailInfo, localeCode, localeTag, serverTimeZone, t, onClose, onFilterConversation, onOpenInSessionInspector,
 }: {
   detail: LogEntry;
   detailInfo: ReturnType<typeof statusCodeInfo> | null;
@@ -1107,6 +1126,7 @@ function LogDetailDialog({
   t: TFn;
   onClose: () => void;
   onFilterConversation?: (conversationId: string) => void;
+  onOpenInSessionInspector?: (conversationId: string) => void;
 }) {
   const dialogRef = useModalDialog(true);
   const [copied, setCopied] = useState(false);
@@ -1201,14 +1221,27 @@ function LogDetailDialog({
                 <span className="muted">{t("logs.detail.conversation")}</span>
                 <span className="log-detail-request-row">
                   <span className="mono log-detail-break">{detail.conversationId}</span>
-                  {onFilterConversation && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => onFilterConversation(detail.conversationId!)}
-                    >
-                      {t("logs.filter.conversation.apply")}
-                    </button>
+                  {(onFilterConversation || onOpenInSessionInspector) && (
+                    <span className="flex shrink-0 flex-col items-end gap-1">
+                      {onFilterConversation && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => onFilterConversation(detail.conversationId!)}
+                        >
+                          {t("logs.filter.conversation.apply")}
+                        </button>
+                      )}
+                      {onOpenInSessionInspector && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => onOpenInSessionInspector(detail.conversationId!)}
+                        >
+                          {t("logs.detail.openInSessionInspector")}
+                        </button>
+                      )}
+                    </span>
                   )}
                 </span>
               </>

@@ -3,6 +3,8 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
+import { resolveAppHashChange } from "../src/app-routing";
+import { MarkdownBlockBody } from "../src/components/session-inspector/MarkdownBlockBody";
 import Sessions from "../src/pages/Sessions";
 
 const globals = ["document", "window", "navigator", "localStorage", "HTMLElement", "Node", "Element", "IS_REACT_ACT_ENVIRONMENT"] as const;
@@ -195,5 +197,92 @@ describe("Sessions page", () => {
     expect(host.querySelector(".si-divergence-banner")?.textContent).toContain("Cache prefix diverged");
     expect(host.querySelector(".si-cutoff-line")?.textContent).toContain("2000");
     expect(host.querySelector(".si-col-outline")?.textContent).toContain("Working principles");
+  });
+
+  test("renders blockquotes, GFM tables, syntax-highlighted code blocks, and color-paired XML tags with toggleable formatting", async () => {
+    const sample = [
+      "> - sdfsdf",
+      "> **test**",
+      "",
+      "| Tool | Status |",
+      "| --- | ---: |",
+      "| `bash` | **ready** |",
+      "",
+      "For example:",
+      "",
+      "```js",
+      "const command = [",
+      '  "pwd",',
+      '].join("\\n");',
+      "const result = await tools.bash({ command });",
+      "```",
+      "",
+      "<skill>",
+      "  <name>audit-workbench-corrector</name>",
+      "  <description>NBHarness Workbench&apos;s automatic corrector.</description>",
+      "  <location>I:\\Programming\\NBHarness\\SKILL.md</location>",
+      "</skill>",
+    ].join("\n");
+
+    const host = testWindow.document.createElement("div");
+    testWindow.document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <MarkdownBlockBody
+          text={sample}
+          formatting={{ markdown: true, syntaxHighlight: true, xmlTags: true }}
+        />,
+      );
+    });
+
+    // Blockquote contains nested list item + bold text
+    const quote = host.querySelector("blockquote.si-md-quote");
+    expect(quote).not.toBeNull();
+    expect(quote?.querySelector("ul li")?.textContent).toContain("sdfsdf");
+    expect(quote?.querySelector("strong")?.textContent).toBe("test");
+
+    // GFM table renders header & aligned cells with inline markdown
+    const table = host.querySelector("table.si-md-table");
+    expect(table).not.toBeNull();
+    expect(table?.querySelectorAll("thead th").length).toBe(2);
+    expect(table?.querySelector("tbody td code")?.textContent).toBe("bash");
+    expect(table?.querySelector("tbody td strong")?.textContent).toBe("ready");
+
+    // Syntax-highlighted JS code block
+    const pre = host.querySelector("pre.si-md-pre");
+    expect(pre?.querySelector(".si-md-lang")?.textContent).toBe("js");
+    expect(pre?.querySelector(".si-tok-kw")?.textContent).toBe("const");
+    expect(pre?.querySelector(".si-tok-str")?.textContent).toBe('"pwd"');
+
+    // Paired XML tags share one color class and decode &apos;
+    const skillBlock = host.querySelector(".si-xml-block");
+    expect(skillBlock).not.toBeNull();
+    expect(skillBlock?.querySelector(".si-xml-block-head .si-xml-tag-label")?.textContent).toBe("<skill>");
+    expect(skillBlock?.querySelector(".si-xml-block-foot .si-xml-tag-label")?.textContent).toBe("</skill>");
+    const pairRows = [...(skillBlock?.querySelectorAll(".si-xml-pair-row") ?? [])];
+    expect(pairRows.length).toBe(3);
+    expect(pairRows[1]?.textContent).toContain("NBHarness Workbench's automatic corrector.");
+
+    // Disabling all formatting switches to raw verbatim text
+    await act(async () => {
+      root!.render(
+        <MarkdownBlockBody
+          text={sample}
+          formatting={{ markdown: false, syntaxHighlight: false, xmlTags: false }}
+        />,
+      );
+    });
+    expect(host.querySelector("pre.si-raw-text")).not.toBeNull();
+    expect(host.querySelector("blockquote")).toBeNull();
+    expect(host.querySelector(".si-xml-block")).toBeNull();
+    expect(host.textContent).toContain("&apos;");
+  });
+
+  test("preserves #sessions?session=<id> deep-link query in app routing", () => {
+    const resolved = resolveAppHashChange("sessions?session=conv-123");
+    expect(resolved.page).toBe("sessions");
+    expect(resolved.replaceTo).toBeNull();
   });
 });

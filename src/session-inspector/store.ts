@@ -673,9 +673,18 @@ export function listCapturedSessions(options?: { query?: string; activeOnly?: bo
   });
 }
 
+function findSession(sessionId: string): StoredSession | undefined {
+  const direct = sessions.get(sessionId);
+  if (direct) return direct;
+  for (const candidate of sessions.values()) {
+    if (candidate.conversationId === sessionId) return candidate;
+  }
+  return undefined;
+}
+
 export function getCapturedSessionDetail(sessionId: string, requestedTurnId?: string): SessionDetailResponse | null {
   loadFromDiskIfNeeded();
-  const session = sessions.get(sessionId);
+  const session = findSession(sessionId);
   if (!session) return null;
   const turns = session.turns.map(summarizeTurn);
   const selectedTurn = requestedTurnId
@@ -690,7 +699,7 @@ export function getCapturedSessionDetail(sessionId: string, requestedTurnId?: st
 
 export function getCapturedSessionTurn(sessionId: string, turnId: string): CapturedTurn | null {
   loadFromDiskIfNeeded();
-  const session = sessions.get(sessionId);
+  const session = findSession(sessionId);
   if (!session) return null;
   return session.turns.find(t => t.id === turnId) ?? null;
 }

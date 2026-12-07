@@ -23,12 +23,32 @@ import { SessionList } from "../components/session-inspector/SessionList";
 import { SessionTurnTree } from "../components/session-inspector/SessionTurnTree";
 import { PromptInspector } from "../components/session-inspector/PromptInspector";
 import { PromptOutline } from "../components/session-inspector/PromptOutline";
+import { FormattingOptionsMenu } from "../components/session-inspector/FormattingOptionsMenu";
+import { useSessionFormatting } from "../components/session-inspector/formatting";
+import { normalizeHashPath, splitHashQuery } from "../hash-routing";
 import "./sessions.css";
 
 const POLL_INTERVAL_MS = 2500;
 
+function readSessionIdFromHash(): string | null {
+  if (typeof window === "undefined") return null;
+  const { path, query } = splitHashQuery(normalizeHashPath(window.location.hash));
+  if (path !== "sessions" || !query) return null;
+  const id = new URLSearchParams(query).get("session")?.trim();
+  return id || null;
+}
+
+function replaceSessionHash(sessionId: string | null): void {
+  if (typeof window === "undefined") return;
+  const next = sessionId ? `#sessions?session=${encodeURIComponent(sessionId)}` : "#sessions";
+  if (window.location.hash !== next) {
+    window.history.replaceState(null, "", next);
+  }
+}
+
 export default function Sessions({ apiBase }: { apiBase: string }) {
   const { t } = useI18n();
+  const [formatting, updateFormatting] = useSessionFormatting();
   const [settingsState, setSettingsState] = useState<SessionInspectorSettingsState | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [query, setQuery] = useState("");
@@ -37,8 +57,9 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notFoundSessionId, setNotFoundSessionId] = useState<string | null>(null);
 
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(() => readSessionIdFromHash());
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
   const [selectedTurn, setSelectedTurn] = useState<CapturedTurn | null>(null);
   const [selectedTurnId, setSelectedTurnId] = useState<string | null>(null);
@@ -76,7 +97,28 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
       }
     }
     setError(null);
+    setNotFoundSessionId(null);
   }, [defaultCollapsedForTurn]);
+
+  // Sync deep-link `#sessions?session=<id>` changes (e.g. jumping from Logs)
+  useEffect(() => {
+    const onHashChange = () => {
+      const target = readSessionIdFromHash();
+      if (target && target !== selectedSessionId) {
+        setSelectedSessionId(target);
+        setSelectedTurnId(null);
+        setSelectedTurn(null);
+        setDetail(null);
+        setFollowLatestTurn(true);
+        setCollapsedBlocks(new Set());
+        setActiveAnchorId(null);
+        setNotFoundSessionId(null);
+        setError(null);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [selectedSessionId]);
 
   const refreshListNow = useCallback(async () => {
     try {
@@ -141,7 +183,13 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
         })
         .catch(err => {
           if (controller.signal.aborted) return;
-          setError(err instanceof Error ? err.message : String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("session_not_found") || msg.includes("404")) {
+            setNotFoundSessionId(selectedSessionId);
+            setError(null);
+          } else {
+            setError(msg);
+          }
         });
     };
     run();
@@ -198,6 +246,9 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     setFollowLatestTurn(true);
     setCollapsedBlocks(new Set());
     setActiveAnchorId(null);
+    setNotFoundSessionId(null);
+    setError(null);
+    replaceSessionHash(sessionId);
   };
 
   const handleSelectTurn = async (turnId: string) => {
@@ -314,6 +365,9 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
                   setSelectedSessionId(null);
                   setDetail(null);
                   setSelectedTurn(null);
+                  setNotFoundSessionId(null);
+                  setError(null);
+                  replaceSessionHash(null);
                 }}
               >
                 <IconChevron className="size-3.5 rotate-180" />
@@ -382,6 +436,8 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
             <IconRefresh />
           </button>
 
+          <FormattingOptionsMenu options={formatting} onChange={updateFormatting} />
+
           <button
             type="button"
             className={quietButton}
@@ -395,6 +451,12 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
       </div>
 
       {error && <Notice tone="err">{error}</Notice>}
+
+      {notFoundSessionId && (
+        <Notice tone="warn">
+          {t("sessions.notCapturedNotice", { id: notFoundSessionId })}
+        </Notice>
+      )}
 
       {settingsOpen && settingsState && (
         <SessionSettingsPanel
@@ -435,6 +497,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
               collapsedBlocks={collapsedBlocks}
               onToggleBlock={handleToggleBlock}
               onJumpToAnchor={handleJumpToAnchor}
+              formatting={formatting}
             />
           ) : (
             <div className="si-col si-col-main flex items-center justify-center p-10 text-[13px] text-fg-muted">

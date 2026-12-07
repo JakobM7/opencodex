@@ -4,7 +4,9 @@ import { formatTokens } from "../../format-tokens";
 import { IconAlert, IconChevron } from "../../icons";
 import { cn } from "@/lib/utils";
 import type { CapturedTurn, PromptBlock, PromptToolDefinition } from "./api";
+import { DEFAULT_SESSION_FORMATTING, type SessionFormattingOptions } from "./formatting";
 import { MarkdownBlockBody } from "./MarkdownBlockBody";
+import { highlightCode } from "./syntax-highlight";
 
 interface PromptInspectorProps {
   turn: CapturedTurn;
@@ -12,6 +14,7 @@ interface PromptInspectorProps {
   collapsedBlocks: ReadonlySet<string>;
   onToggleBlock: (blockId: string) => void;
   onJumpToAnchor: (anchorId: string) => void;
+  formatting?: SessionFormattingOptions;
 }
 
 const LONG_TEXT_PREVIEW_CHARS = 12_000;
@@ -41,7 +44,15 @@ function divergenceReasonKey(reason: CapturedTurn["divergence"]["reason"]):
   return "sessions.divReasonGeneric";
 }
 
-function ToolRow({ tool, highlight }: { tool: PromptToolDefinition; highlight: boolean }) {
+function ToolRow({
+  tool,
+  highlight,
+  formatting,
+}: {
+  tool: PromptToolDefinition;
+  highlight: boolean;
+  formatting: SessionFormattingOptions;
+}) {
   const { t, locale } = useI18n();
   const [schemaOpen, setSchemaOpen] = useState(false);
 
@@ -76,20 +87,33 @@ function ToolRow({ tool, highlight }: { tool: PromptToolDefinition; highlight: b
         </div>
       </div>
       {tool.description && (
-        <p className="mt-1 mb-0 text-[12.5px] leading-5 text-fg-muted whitespace-pre-wrap">
-          {tool.description}
-        </p>
+        <div className="si-tool-desc mt-1.5">
+          <MarkdownBlockBody text={tool.description} formatting={formatting} compact />
+        </div>
       )}
       {schemaOpen && tool.schema !== undefined && (
         <pre className="si-md-pre mt-2">
-          <code>{JSON.stringify(tool.schema, null, 2)}</code>
+          <span className="si-md-lang">json</span>
+          <code>
+            {formatting.syntaxHighlight
+              ? highlightCode(JSON.stringify(tool.schema, null, 2), "json")
+              : JSON.stringify(tool.schema, null, 2)}
+          </code>
         </pre>
       )}
     </div>
   );
 }
 
-function ToolsBlockContent({ block, divergedToolName }: { block: PromptBlock; divergedToolName?: string }) {
+function ToolsBlockContent({
+  block,
+  divergedToolName,
+  formatting,
+}: {
+  block: PromptBlock;
+  divergedToolName?: string;
+  formatting: SessionFormattingOptions;
+}) {
   const { t } = useI18n();
   const [filter, setFilter] = useState("");
   const tools = block.tools ?? [];
@@ -117,6 +141,7 @@ function ToolsBlockContent({ block, divergedToolName }: { block: PromptBlock; di
             key={`${tool.name}-${i}`}
             tool={tool}
             highlight={divergedToolName !== undefined && tool.name === divergedToolName}
+            formatting={formatting}
           />
         ))}
       </div>
@@ -124,12 +149,31 @@ function ToolsBlockContent({ block, divergedToolName }: { block: PromptBlock; di
   );
 }
 
-function BlockBody({ block, divergedToolName }: { block: PromptBlock; divergedToolName?: string }) {
+function looksLikeJsonText(text: string): boolean {
+  const trimmed = text.trim();
+  return (trimmed.startsWith("{") && trimmed.endsWith("}"))
+    || (trimmed.startsWith("[") && trimmed.endsWith("]"));
+}
+
+function looksLikeRichMarkup(text: string): boolean {
+  return /(?:^|\n)\s*(?:#{1,6}\s|>\s?|```|~~~|\|[^|\n]+\|)/.test(text)
+    || /<([A-Za-z][A-Za-z0-9_.:-]*)(?:\s[^<>]*)?>[\s\S]*?<\/\1>/.test(text);
+}
+
+function BlockBody({
+  block,
+  divergedToolName,
+  formatting,
+}: {
+  block: PromptBlock;
+  divergedToolName?: string;
+  formatting: SessionFormattingOptions;
+}) {
   const { t } = useI18n();
   const [showFull, setShowFull] = useState(false);
 
   if (block.kind === "tool-definitions") {
-    return <ToolsBlockContent block={block} divergedToolName={divergedToolName} />;
+    return <ToolsBlockContent block={block} divergedToolName={divergedToolName} formatting={formatting} />;
   }
 
   const text = block.text ?? "";
@@ -140,10 +184,36 @@ function BlockBody({ block, divergedToolName }: { block: PromptBlock; divergedTo
   if (block.kind === "tool-call" || block.kind === "tool-result") {
     const isLong = text.length > LONG_TEXT_PREVIEW_CHARS && !showFull;
     const shown = isLong ? text.slice(0, LONG_TEXT_PREVIEW_CHARS) : text;
+    const isJson = looksLikeJsonText(shown);
+
+    if (
+      block.kind === "tool-result"
+      && !isJson
+      && (formatting.markdown || formatting.xmlTags)
+      && looksLikeRichMarkup(shown)
+    ) {
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="si-tool-result-rich">
+            <MarkdownBlockBody text={shown} formatting={formatting} compact />
+          </div>
+          {isLong && (
+            <button type="button" className="si-mini-btn self-start" onClick={() => setShowFull(true)}>
+              {t("sessions.showFullContent", { chars: text.length })}
+            </button>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="flex flex-col gap-2">
         <pre className="si-md-pre si-tool-pre">
-          <code>{shown}</code>
+          <code>
+            {formatting.syntaxHighlight
+              ? highlightCode(shown, isJson ? "json" : undefined)
+              : shown}
+          </code>
         </pre>
         {isLong && (
           <button type="button" className="si-mini-btn self-start" onClick={() => setShowFull(true)}>
@@ -156,8 +226,8 @@ function BlockBody({ block, divergedToolName }: { block: PromptBlock; divergedTo
 
   if (block.kind === "thinking") {
     return (
-      <div className="si-thinking-body whitespace-pre-wrap">
-        {text}
+      <div className="si-thinking-body">
+        <MarkdownBlockBody text={text} formatting={formatting} compact />
       </div>
     );
   }
@@ -171,7 +241,7 @@ function BlockBody({ block, divergedToolName }: { block: PromptBlock; divergedTo
 
   return (
     <div className="flex flex-col gap-2">
-      <MarkdownBlockBody text={shown} headings={block.headings} />
+      <MarkdownBlockBody text={shown} headings={block.headings} formatting={formatting} />
       {isLong && (
         <button type="button" className="si-mini-btn self-start" onClick={() => setShowFull(true)}>
           {t("sessions.showFullContent", { chars: text.length })}
@@ -187,6 +257,7 @@ export function PromptInspector({
   collapsedBlocks,
   onToggleBlock,
   onJumpToAnchor,
+  formatting = DEFAULT_SESSION_FORMATTING,
 }: PromptInspectorProps) {
   const { t, locale } = useI18n();
   const [metaOpen, setMetaOpen] = useState(false);
@@ -311,7 +382,11 @@ export function PromptInspector({
                 </div>
                 {rawOpen && (
                   <pre className="si-md-pre max-h-80 overflow-auto">
-                    <code>{turn.rawBodyJson}</code>
+                    <code>
+                      {formatting.syntaxHighlight
+                        ? highlightCode(turn.rawBodyJson, "json")
+                        : turn.rawBodyJson}
+                    </code>
                   </pre>
                 )}
               </div>
@@ -444,6 +519,7 @@ export function PromptInspector({
                       <BlockBody
                         block={block}
                         divergedToolName={isDivergent ? turn.divergence.firstDivergentToolName : undefined}
+                        formatting={formatting}
                       />
                     </div>
                   )}

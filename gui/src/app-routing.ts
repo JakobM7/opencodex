@@ -172,7 +172,7 @@ export const INTEGRATION_TAB_HASHES = [
  * deep link pre-fills (`#models/combos/jev-auto?decisionProvider=<name>`). Anywhere else the
  * query is dropped.
  */
-export const QUERY_HASH_PATHS: readonly string[] = ["providers", "models/compatibility", JEV_AUTO_CREATE_HASH];
+export const QUERY_HASH_PATHS: readonly string[] = ["providers", "sessions", "models/compatibility", JEV_AUTO_CREATE_HASH];
 
 /** Where the retired `#claude/account` bookmark lands: Anthropic's Accounts tab on Providers. */
 export const CLAUDE_ACCOUNT_REDIRECT = "providers?provider=anthropic&tab=accounts";
