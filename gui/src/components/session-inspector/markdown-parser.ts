@@ -10,13 +10,26 @@ export interface ListItemNode {
   checked?: boolean;
 }
 
+export interface OutlineTreeItem {
+  id: string;
+  kind: "heading" | "xml";
+  label: string;
+  tagName?: string;
+  hint?: string;
+  level: 1 | 2 | 3;
+  colorIdx?: number;
+  estimatedTokens: number;
+  children: OutlineTreeItem[];
+}
+
 export type MarkdownSegment =
-  | { kind: "heading"; level: 1 | 2 | 3 | 4 | 5 | 6; text: string; anchorId?: string }
+  | { kind: "heading"; nodeId: string; level: 1 | 2 | 3 | 4 | 5 | 6; text: string; anchorId?: string }
   | { kind: "hr" }
-  | { kind: "xml-tag"; text: string; tagName: string; colorIdx: number; anchorId?: string }
-  | { kind: "xml-inline-pair"; tagName: string; attrs: string; innerText: string; colorIdx: number; anchorId?: string }
+  | { kind: "xml-tag"; nodeId: string; text: string; tagName: string; colorIdx: number; anchorId?: string }
+  | { kind: "xml-inline-pair"; nodeId: string; tagName: string; attrs: string; innerText: string; colorIdx: number; anchorId?: string }
   | {
     kind: "xml-block";
+    nodeId: string;
     tagName: string;
     attrs: string;
     innerText: string;
@@ -94,6 +107,17 @@ function peekInnerXmlHint(lines: readonly string[]): string | undefined {
     break;
   }
   return undefined;
+}
+
+function extractAttrHint(attrs: string): string | undefined {
+  if (!attrs) return undefined;
+  const m = /\b(?:name|path|file|id|title)\s*=\s*(?:"([^"\n]{1,160})"|'([^'\n]{1,160})')/i.exec(attrs);
+  const raw = (m?.[1] ?? m?.[2])?.trim();
+  if (!raw) return undefined;
+  // Shorten long file paths to last 2 segments for compact outline/sticky display
+  const parts = raw.split(/[\\/]/).filter(Boolean);
+  if (parts.length > 2) return parts.slice(-2).join("/");
+  return raw;
 }
 
 function dedentCommon(lines: string[]): string {
@@ -303,10 +327,13 @@ export function parseMarkdownSegments(
   baseOffset = 0,
   depth = 0,
   explicitLineOffsets?: readonly number[],
+  idPrefix = "md",
 ): MarkdownSegment[] {
   const lines = splitLinesWithOffsets(text, baseOffset, explicitLineOffsets);
   const segments: MarkdownSegment[] = [];
   let i = 0;
+  let seq = 0;
+  const nextId = () => `${idPrefix}-${seq++}`;
 
   while (i < lines.length) {
     const entry = lines[i]!;
@@ -349,6 +376,7 @@ export function parseMarkdownSegments(
           if (countTagEvents(inner, xmlOpen.tagName).opens === 0) {
             segments.push({
               kind: "xml-inline-pair",
+              nodeId: nextId(),
               tagName: xmlOpen.tagName,
               attrs: xmlOpen.attrs,
               innerText: inner,
@@ -378,9 +406,10 @@ export function parseMarkdownSegments(
               innerLineOffsets.push(lines[closeIdx]!.offset);
             }
             const innerOffset = innerLineOffsets[0] ?? entry.offset;
-            const hint = peekInnerXmlHint(innerLines);
+            const hint = peekInnerXmlHint(innerLines) ?? extractAttrHint(xmlOpen.attrs);
             segments.push({
               kind: "xml-block",
+              nodeId: nextId(),
               tagName: xmlOpen.tagName,
               attrs: xmlOpen.attrs,
               innerText: dedentCommon(innerLines),
@@ -403,6 +432,7 @@ export function parseMarkdownSegments(
       const tagName = m ? m[1]! : "tag";
       segments.push({
         kind: "xml-tag",
+        nodeId: nextId(),
         text: trimmed,
         tagName,
         colorIdx: xmlTagColorIndex(tagName),
@@ -419,6 +449,7 @@ export function parseMarkdownSegments(
         const level = mdHeading[1]!.length as 1 | 2 | 3 | 4 | 5 | 6;
         segments.push({
           kind: "heading",
+          nodeId: nextId(),
           level,
           text: mdHeading[2]!.trim(),
           anchorId: headingByOffset.get(entry.offset),
@@ -571,4 +602,82 @@ export function parseMarkdownSegments(
   }
 
   return segments;
+}
+
+const OUTLINE_DEFAULT_OPTIONS: SessionFormattingOptions = {
+  markdown: true,
+  syntaxHighlight: false,
+  xmlTags: true,
+};
+
+function estimateBlockTokens(text: string): number {
+  return text ? Math.max(1, Math.ceil(text.length / 4)) : 0;
+}
+
+/**
+ * Build a nested outline tree (XML tag hierarchy + Markdown headings) from a prompt block's text
+ * using the exact same deterministic node IDs rendered by MarkdownBlockBody, so every outline item
+ * displays true nesting and jumps accurately to its DOM node in the center pane.
+ */
+export function buildBlockOutlineTree(
+  blockId: string,
+  text: string,
+  headingByOffset: ReadonlyMap<number, string> = new Map(),
+  options: SessionFormattingOptions = OUTLINE_DEFAULT_OPTIONS,
+): OutlineTreeItem[] {
+  if (!text) return [];
+  const walk = (
+    src: string,
+    baseOffset: number,
+    depth: number,
+    lineOffsets: readonly number[] | undefined,
+    prefix: string,
+  ): OutlineTreeItem[] => {
+    const segments = parseMarkdownSegments(src, headingByOffset, options, baseOffset, depth, lineOffsets, prefix);
+    const items: OutlineTreeItem[] = [];
+    for (const seg of segments) {
+      if (seg.kind === "xml-block") {
+        const id = seg.anchorId ?? seg.nodeId;
+        const children = depth < MAX_PARSE_DEPTH - 1
+          ? walk(seg.innerText, seg.innerOffset, depth + 1, seg.innerLineOffsets, seg.nodeId)
+          : [];
+        items.push({
+          id,
+          kind: "xml",
+          label: `<${seg.tagName}>`,
+          tagName: seg.tagName,
+          ...(seg.hint ? { hint: seg.hint } : {}),
+          level: Math.min(3, depth + 1) as 1 | 2 | 3,
+          colorIdx: seg.colorIdx,
+          estimatedTokens: estimateBlockTokens(seg.innerText),
+          children,
+        });
+      } else if (seg.kind === "heading" && seg.level <= 3) {
+        const id = seg.anchorId ?? seg.nodeId;
+        items.push({
+          id,
+          kind: "heading",
+          label: seg.text.slice(0, 96),
+          level: seg.level as 1 | 2 | 3,
+          estimatedTokens: 0,
+          children: [],
+        });
+      } else if (seg.kind === "xml-tag") {
+        const id = seg.anchorId ?? seg.nodeId;
+        items.push({
+          id,
+          kind: "xml",
+          label: seg.text,
+          tagName: seg.tagName,
+          level: Math.min(3, depth + 1) as 1 | 2 | 3,
+          colorIdx: seg.colorIdx,
+          estimatedTokens: 0,
+          children: [],
+        });
+      }
+    }
+    return items;
+  };
+
+  return walk(text, 0, 0, undefined, blockId);
 }

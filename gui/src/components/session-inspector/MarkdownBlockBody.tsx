@@ -192,7 +192,7 @@ function XmlBlockView({
   hint,
   colorIdx,
   anchorId,
-  scopeId,
+  nodeId,
   headingByOffset,
   options,
   depth,
@@ -206,7 +206,7 @@ function XmlBlockView({
   hint?: string;
   colorIdx: number;
   anchorId?: string;
-  scopeId: string;
+  nodeId: string;
   headingByOffset: ReadonlyMap<number, string>;
   options: SessionFormattingOptions;
   depth: number;
@@ -214,18 +214,21 @@ function XmlBlockView({
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const childSegments = useMemo(
-    () => parseMarkdownSegments(innerText, headingByOffset, options, innerOffset, depth + 1, innerLineOffsets),
-    [innerText, headingByOffset, options, innerOffset, depth, innerLineOffsets],
+    () => parseMarkdownSegments(innerText, headingByOffset, options, innerOffset, depth + 1, innerLineOffsets, nodeId),
+    [innerText, headingByOffset, options, innerOffset, depth, innerLineOffsets, nodeId],
   );
   const lineCount = useMemo(() => innerText.split("\n").length, [innerText]);
+  const domId = anchorId ?? nodeId;
+  const trimmedAttrs = attrs.trim();
 
   return (
     <div
-      id={anchorId ?? scopeId}
-      data-si-anchor={anchorId}
-      data-si-scope-kind="xml"
-      data-si-scope-id={anchorId ?? scopeId}
+      id={domId}
+      data-si-anchor={domId}
+      data-si-scope-kind={collapsed ? undefined : "xml"}
+      data-si-scope-id={domId}
       data-si-scope-label={`<${tagName}>`}
+      data-si-scope-attrs={trimmedAttrs || undefined}
       data-si-scope-color={String(colorIdx)}
       data-si-scope-hint={hint}
       className={cn("si-xml-block", `si-xml-c${colorIdx}`, collapsed && "si-xml-block--collapsed")}
@@ -359,11 +362,12 @@ function SegmentList({
         if (seg.kind === "heading") {
           const visualLevel = Math.min(3, seg.level);
           const Tag = seg.level === 1 ? "h4" : seg.level === 2 ? "h5" : "h6";
+          const domId = seg.anchorId ?? seg.nodeId;
           return (
             <Tag
               key={idx}
-              id={seg.anchorId}
-              data-si-anchor={seg.anchorId}
+              id={domId}
+              data-si-anchor={domId}
               className={`si-md-h si-md-h${visualLevel}`}
             >
               {renderInline(seg.text, options, inXml)}
@@ -374,11 +378,12 @@ function SegmentList({
           return <hr key={idx} className="si-md-hr" />;
         }
         if (seg.kind === "xml-tag") {
+          const domId = seg.anchorId ?? seg.nodeId;
           return (
             <div
               key={idx}
-              id={seg.anchorId}
-              data-si-anchor={seg.anchorId}
+              id={domId}
+              data-si-anchor={domId}
               className={`si-md-xml-tag si-xml-c${seg.colorIdx}`}
             >
               <code>{seg.text}</code>
@@ -386,11 +391,12 @@ function SegmentList({
           );
         }
         if (seg.kind === "xml-inline-pair") {
+          const domId = seg.anchorId ?? seg.nodeId;
           return (
             <div
               key={idx}
-              id={seg.anchorId}
-              data-si-anchor={seg.anchorId}
+              id={domId}
+              data-si-anchor={domId}
               className={`si-xml-pair-row si-xml-c${seg.colorIdx}`}
             >
               <code className="si-xml-delim">{`<${seg.tagName}${seg.attrs}>`}</code>
@@ -402,7 +408,6 @@ function SegmentList({
           );
         }
         if (seg.kind === "xml-block") {
-          const scopeId = seg.anchorId ?? [blockId ?? "md", depth, seg.innerOffset, idx].join("-");
           return (
             <XmlBlockView
               key={idx}
@@ -414,7 +419,7 @@ function SegmentList({
               hint={seg.hint}
               colorIdx={seg.colorIdx}
               anchorId={seg.anchorId}
-              scopeId={scopeId}
+              nodeId={seg.nodeId}
               headingByOffset={headingByOffset}
               options={options}
               depth={depth}
@@ -528,8 +533,12 @@ export function MarkdownBlockBody({
   }, [headings]);
 
   const segments = useMemo(
-    () => (formatting.markdown || formatting.xmlTags ? parseMarkdownSegments(text, headingByOffset, formatting, 0, 0) : []),
-    [text, headingByOffset, formatting],
+    () => (
+      formatting.markdown || formatting.xmlTags
+        ? parseMarkdownSegments(text, headingByOffset, formatting, 0, 0, undefined, blockId ?? "md")
+        : []
+    ),
+    [text, headingByOffset, formatting, blockId],
   );
 
   if (!formatting.markdown && !formatting.xmlTags) {

@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
 import { resolveAppHashChange } from "../src/app-routing";
 import { MarkdownBlockBody } from "../src/components/session-inspector/MarkdownBlockBody";
+import { buildBlockOutlineTree } from "../src/components/session-inspector/markdown-parser";
+import { PromptOutline } from "../src/components/session-inspector/PromptOutline";
 import {
   decideTurnSwitchScroll,
   loadSessionViewState,
@@ -387,5 +389,92 @@ describe("Sessions page", () => {
     expect(restored?.scrollTop).toBe(520);
     expect(restored?.anchorId).toBe("blk-1");
     expect(restored?.collapsedBlocks).toEqual(["blk-0"]);
+  });
+
+  test("nests <project_instructions path =\"...\"> inside <project_context> in outline with clickable matching DOM IDs", async () => {
+    const sample = [
+      "<project_context>",
+      '<project_instructions path ="I:\\Programming\\NBHarness\\AGENTS.md">',
+      "# Working principles",
+      "Follow rules.",
+      "</project_instructions> ",
+      "",
+      "</project_context>",
+    ].join("\n");
+
+    const tree = buildBlockOutlineTree("blk-0", sample);
+    expect(tree.length).toBe(1);
+    expect(tree[0]?.tagName).toBe("project_context");
+    expect(tree[0]?.children.length).toBe(1);
+    expect(tree[0]?.children[0]?.tagName).toBe("project_instructions");
+    expect(tree[0]?.children[0]?.hint).toBe("NBHarness/AGENTS.md");
+    expect(tree[0]?.children[0]?.children[0]?.label).toBe("Working principles");
+
+    const jumped: Array<{ anchorId: string; parentBlockId?: string }> = [];
+    const turn: CapturedTurn = {
+      id: "t-nested",
+      turnNumber: 1,
+      timestamp: Date.now(),
+      inFlight: false,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      wireFormat: "anthropic",
+      payloadSource: "outbound",
+      requestMetadata: {},
+      settingsSnapshot: {},
+      settingsFingerprint: "fp",
+      totalEstimatedTokens: 200,
+      divergence: { status: "first", sharedPrefixBlocks: 0, parentTotalBlocks: 0, overlapRatio: 1 },
+      cacheCutoff: { cachedTokens: 0, confidence: "none", breakpointBlockIndices: [] },
+      tree: { parentTurnId: null, branchId: "main", branchDepth: 0, isBranchPoint: false },
+      blocks: [{
+        id: "blk-0",
+        index: 0,
+        section: "system",
+        sectionIndex: 0,
+        kind: "system",
+        label: "System",
+        text: sample,
+        preview: "project_context",
+        estimatedTokens: 200,
+        cumulativeEstimatedTokens: 200,
+        contentHash: "h1",
+        wireHash: "w1",
+      }],
+    };
+
+    const host = testWindow.document.createElement("div");
+    testWindow.document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <LanguageProvider>
+          <div>
+            <MarkdownBlockBody text={sample} blockId="blk-0" />
+            <PromptOutline
+              turn={turn}
+              activeAnchorId={null}
+              onJumpToAnchor={(anchorId, parentBlockId) => jumped.push({ anchorId, parentBlockId })}
+            />
+          </div>
+        </LanguageProvider>,
+      );
+    });
+
+    // Nested outline structure renders <project_instructions> inside .si-outline-tree--nested under <project_context>
+    const nestedList = host.querySelector(".si-outline-tree--nested");
+    expect(nestedList).not.toBeNull();
+    const instrBtn = [...(nestedList?.querySelectorAll<HTMLButtonElement>("button.si-outline-sublink") ?? [])]
+      .find(b => b.textContent?.includes("<project_instructions>"));
+    expect(instrBtn).toBeDefined();
+
+    // Clicking the nested tag fires onJumpToAnchor with an ID that exists directly in the rendered Markdown DOM!
+    await act(async () => { instrBtn!.click(); });
+    expect(jumped.length).toBe(1);
+    expect(jumped[0]?.parentBlockId).toBe("blk-0");
+    const targetEl = testWindow.document.getElementById(jumped[0]!.anchorId);
+    expect(targetEl).not.toBeNull();
+    expect(targetEl?.getAttribute("data-si-scope-label")).toBe("<project_instructions>");
   });
 });

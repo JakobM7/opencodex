@@ -1,73 +1,10 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useI18n } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { IconChevron } from "../../icons";
 import { cn } from "@/lib/utils";
-import type { CapturedTurn, PromptSectionHeading } from "./api";
-import { xmlTagColorIndex } from "./markdown-parser";
-
-function resolveOutlineXmlMeta(heading: PromptSectionHeading): { tagName: string; hint?: string } | null {
-  if (heading.xmlTagName) {
-    const prefix = `<${heading.xmlTagName}>`;
-    const rest = heading.title.startsWith(prefix) ? heading.title.slice(prefix.length).replace(/^\s*·\s*/, "").trim() : "";
-    return { tagName: heading.xmlTagName, ...(rest ? { hint: rest } : {}) };
-  }
-  const m = /^<([A-Za-z][A-Za-z0-9_.:-]*)>(?:\s*·\s*(.+))?$/.exec(heading.title.trim());
-  if (!m) return null;
-  return { tagName: m[1]!, ...(m[2]?.trim() ? { hint: m[2]!.trim() } : {}) };
-}
-
-function OutlineHeadingRow({
-  heading,
-  blockId,
-  activeAnchorId,
-  locale,
-  onJumpToAnchor,
-}: {
-  heading: PromptSectionHeading;
-  blockId: string;
-  activeAnchorId: string | null;
-  locale: string;
-  onJumpToAnchor: (anchorId: string, parentBlockId?: string) => void;
-}) {
-  const xml = resolveOutlineXmlMeta(heading);
-  const depth = Math.min(4, heading.depth ?? Math.max(0, heading.level - 1));
-  const colorIdx = xml ? xmlTagColorIndex(xml.tagName) : undefined;
-  const indentPx = 6 + depth * 12;
-
-  return (
-    <li>
-      <button
-        type="button"
-        className={cn(
-          "si-outline-sublink",
-          xml && "si-outline-sublink--xml",
-          colorIdx !== undefined && `si-xml-c${colorIdx}`,
-          activeAnchorId === heading.id && "si-outline-sublink--active",
-        )}
-        style={{ paddingLeft: `${indentPx}px` }}
-        onClick={() => onJumpToAnchor(heading.id, blockId)}
-        title={heading.title}
-      >
-        <span className="si-outline-sublink-main">
-          {depth > 0 && <span className="si-outline-nest-branch" aria-hidden />}
-          {xml ? (
-            <>
-              <span className="si-outline-xml-bar" aria-hidden />
-              <code className="si-outline-xml-tag">{`<${xml.tagName}>`}</code>
-              {xml.hint && <span className="si-outline-xml-hint">{xml.hint}</span>}
-            </>
-          ) : (
-            <span className={cn("truncate", heading.level === 1 && "font-medium")}>{heading.title}</span>
-          )}
-        </span>
-        {heading.estimatedTokens > 0 && (
-          <span className="si-outline-tok">{formatTokens(heading.estimatedTokens, locale)}</span>
-        )}
-      </button>
-    </li>
-  );
-}
+import type { CapturedTurn, PromptBlock } from "./api";
+import { buildBlockOutlineTree, type OutlineTreeItem } from "./markdown-parser";
 
 interface PromptOutlineProps {
   turn: CapturedTurn;
@@ -75,12 +12,142 @@ interface PromptOutlineProps {
   onJumpToAnchor: (anchorId: string, parentBlockId?: string) => void;
 }
 
+function treeContainsAnchor(items: readonly OutlineTreeItem[], anchorId: string | null): boolean {
+  if (!anchorId) return false;
+  for (const item of items) {
+    if (item.id === anchorId) return true;
+    if (item.children.length > 0 && treeContainsAnchor(item.children, anchorId)) return true;
+  }
+  return false;
+}
+
+function buildBlockTreesMap(blocks: readonly PromptBlock[]): Map<string, OutlineTreeItem[]> {
+  const result = new Map<string, OutlineTreeItem[]>();
+  for (const block of blocks) {
+    if (!block.text || block.kind === "tool-definitions" || block.kind === "image") continue;
+    const headingByOffset = new Map<number, string>();
+    if (block.headings) {
+      for (const h of block.headings) headingByOffset.set(h.charOffset, h.id);
+    }
+    const tree = buildBlockOutlineTree(block.id, block.text, headingByOffset);
+    if (tree.length > 0) result.set(block.id, tree);
+  }
+  return result;
+}
+
+function OutlineTreeBranch({
+  items,
+  blockId,
+  activeAnchorId,
+  collapsedNodes,
+  onToggleNode,
+  locale,
+  onJumpToAnchor,
+  parentColorIdx,
+}: {
+  items: readonly OutlineTreeItem[];
+  blockId: string;
+  activeAnchorId: string | null;
+  collapsedNodes: ReadonlySet<string>;
+  onToggleNode: (nodeId: string) => void;
+  locale: string;
+  onJumpToAnchor: (anchorId: string, parentBlockId?: string) => void;
+  parentColorIdx?: number;
+}) {
+  return (
+    <ul
+      className={cn(
+        "si-outline-tree",
+        parentColorIdx !== undefined && `si-outline-tree--nested si-xml-c${parentColorIdx}`,
+      )}
+    >
+      {items.map(item => {
+        const hasChildren = item.children.length > 0;
+        const isCollapsed = collapsedNodes.has(item.id);
+        const isActive = activeAnchorId === item.id;
+        const isXml = item.kind === "xml";
+
+        return (
+          <li key={item.id} className="si-outline-tree-item">
+            <div
+              className={cn(
+                "si-outline-subrow",
+                isXml && item.colorIdx !== undefined && `si-xml-c${item.colorIdx}`,
+                isActive && "si-outline-subrow--active",
+              )}
+            >
+              {hasChildren ? (
+                <button
+                  type="button"
+                  className="si-outline-subchevron"
+                  onClick={() => onToggleNode(item.id)}
+                  aria-expanded={!isCollapsed}
+                  aria-label={item.label}
+                >
+                  <IconChevron className={cn("size-2.5 transition-transform", !isCollapsed && "rotate-90")} />
+                </button>
+              ) : (
+                <span className="si-outline-subspacer" aria-hidden />
+              )}
+
+              <button
+                type="button"
+                className="si-outline-sublink"
+                onClick={() => onJumpToAnchor(item.id, blockId)}
+                title={item.hint ? `${item.label} · ${item.hint}` : item.label}
+              >
+                <span className="si-outline-sublink-main">
+                  {isXml ? (
+                    <>
+                      <span className="si-outline-xml-bar" aria-hidden />
+                      <code className="si-outline-xml-tag">{item.label}</code>
+                      {item.hint && <span className="si-outline-xml-hint">{item.hint}</span>}
+                    </>
+                  ) : (
+                    <span className={cn("truncate", item.level === 1 && "font-medium")}>{item.label}</span>
+                  )}
+                </span>
+                {item.estimatedTokens > 0 && (
+                  <span className="si-outline-tok">{formatTokens(item.estimatedTokens, locale)}</span>
+                )}
+              </button>
+            </div>
+
+            {hasChildren && !isCollapsed && (
+              <OutlineTreeBranch
+                items={item.children}
+                blockId={blockId}
+                activeAnchorId={activeAnchorId}
+                collapsedNodes={collapsedNodes}
+                onToggleNode={onToggleNode}
+                locale={locale}
+                onJumpToAnchor={onJumpToAnchor}
+                parentColorIdx={item.colorIdx}
+              />
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOutlineProps) {
   const { t, locale } = useI18n();
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [collapsedTreeNodes, setCollapsedTreeNodes] = useState<Set<string>>(() => new Set());
 
   const toggleGroup = (id: string) => {
     setCollapsedGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleTreeNode = (id: string) => {
+    setCollapsedTreeNodes(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -97,6 +164,11 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
     1,
     ...turn.blocks.map(b => b.estimatedTokens),
     ...responseBlocks.map(b => b.estimatedTokens),
+  );
+
+  const blockTrees = useMemo(
+    () => buildBlockTreesMap([...turn.blocks, ...(turn.responseBlocks ?? [])]),
+    [turn.blocks, turn.responseBlocks],
   );
 
   return (
@@ -144,16 +216,15 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
       <nav className="si-col-scroll si-outline-scroll" aria-label={t("sessions.outlineTitle")}>
         <ul className="si-outline-list">
           {turn.blocks.map(block => {
-            const hasHeadings = (block.headings?.length ?? 0) > 0;
+            const treeItems = blockTrees.get(block.id) ?? [];
+            const hasTree = treeItems.length > 0;
             const hasTools = block.kind === "tool-definitions" && (block.tools?.length ?? 0) > 0;
-            const hasChildren = hasHeadings || hasTools;
-            // Default tools group collapsed if >8 tools so outline stays clean; headings expanded!
+            const hasChildren = hasTree || hasTools;
             const defaultCollapsed = hasTools && (block.tools?.length ?? 0) > 8;
             const isGroupCollapsed = collapsedGroups.has(block.id) ? !defaultCollapsed : defaultCollapsed;
             const isDivergent = divergentIdx === block.index;
             const isCutoff = cutoffIdx === block.index;
-            const isActive = activeAnchorId === block.id
-              || (block.headings?.some(h => h.id === activeAnchorId) ?? false);
+            const isActive = activeAnchorId === block.id || treeContainsAnchor(treeItems, activeAnchorId);
             const widthPct = Math.min(100, Math.max(4, Math.round((block.estimatedTokens / maxBlockTokens) * 100)));
 
             return (
@@ -204,7 +275,6 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                     <span className="si-outline-tok">{formatTokens(block.estimatedTokens, locale)}</span>
                   </button>
 
-                  {/* Subtle proportional token-size bar */}
                   <span
                     aria-hidden
                     className={cn(
@@ -216,20 +286,19 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                   />
                 </div>
 
-                {/* Nested Markdown Headings (like AGENTS.md / Working principles / Environment) */}
-                {hasHeadings && !isGroupCollapsed && (
-                  <ul className="si-outline-sublist">
-                    {block.headings!.map(heading => (
-                      <OutlineHeadingRow
-                        key={heading.id}
-                        heading={heading}
-                        blockId={block.id}
-                        activeAnchorId={activeAnchorId}
-                        locale={locale}
-                        onJumpToAnchor={onJumpToAnchor}
-                      />
-                    ))}
-                  </ul>
+                {/* Real Nested XML Tag & Markdown Heading Tree */}
+                {hasTree && !isGroupCollapsed && (
+                  <div className="si-outline-subwrap">
+                    <OutlineTreeBranch
+                      items={treeItems}
+                      blockId={block.id}
+                      activeAnchorId={activeAnchorId}
+                      collapsedNodes={collapsedTreeNodes}
+                      onToggleNode={toggleTreeNode}
+                      locale={locale}
+                      onJumpToAnchor={onJumpToAnchor}
+                    />
+                  </div>
                 )}
 
                 {/* Nested Tool Names */}
@@ -256,7 +325,6 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                   </ul>
                 )}
 
-                {/* Estimated Cache Cutoff horizontal marker right in the outline */}
                 {isCutoff && cachedTokens > 0 && (
                   <div className="si-outline-cutoff" title={t("sessions.cacheCutoffLabel", { tokens: formatTokens(cachedTokens, locale), pct: "" })}>
                     <span className="si-outline-cutoff-rule" />
@@ -277,16 +345,16 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
           )}
 
           {responseBlocks.map(block => {
-            const hasHeadings = (block.headings?.length ?? 0) > 0;
+            const treeItems = blockTrees.get(block.id) ?? [];
+            const hasTree = treeItems.length > 0;
             const isGroupCollapsed = collapsedGroups.has(block.id);
-            const isActive = activeAnchorId === block.id
-              || (block.headings?.some(h => h.id === activeAnchorId) ?? false);
+            const isActive = activeAnchorId === block.id || treeContainsAnchor(treeItems, activeAnchorId);
             const widthPct = Math.min(100, Math.max(4, Math.round((block.estimatedTokens / maxBlockTokens) * 100)));
 
             return (
               <li key={block.id} className="si-outline-node">
                 <div className={cn("si-outline-row", isActive && "si-outline-row--active")}>
-                  {hasHeadings ? (
+                  {hasTree ? (
                     <button
                       type="button"
                       className="si-outline-chevron"
@@ -314,19 +382,18 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                   <span aria-hidden className="si-outline-bar si-outline-bar--response" style={{ width: `${widthPct}%` }} />
                 </div>
 
-                {hasHeadings && !isGroupCollapsed && (
-                  <ul className="si-outline-sublist">
-                    {block.headings!.map(heading => (
-                      <OutlineHeadingRow
-                        key={heading.id}
-                        heading={heading}
-                        blockId={block.id}
-                        activeAnchorId={activeAnchorId}
-                        locale={locale}
-                        onJumpToAnchor={onJumpToAnchor}
-                      />
-                    ))}
-                  </ul>
+                {hasTree && !isGroupCollapsed && (
+                  <div className="si-outline-subwrap">
+                    <OutlineTreeBranch
+                      items={treeItems}
+                      blockId={block.id}
+                      activeAnchorId={activeAnchorId}
+                      collapsedNodes={collapsedTreeNodes}
+                      onToggleNode={toggleTreeNode}
+                      locale={locale}
+                      onJumpToAnchor={onJumpToAnchor}
+                    />
+                  </div>
                 )}
               </li>
             );

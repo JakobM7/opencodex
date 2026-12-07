@@ -8,13 +8,17 @@ import { DEFAULT_SESSION_FORMATTING, type SessionFormattingOptions } from "./for
 import { MarkdownBlockBody } from "./MarkdownBlockBody";
 import { highlightCode } from "./syntax-highlight";
 
-interface StickyScopeItem {
+interface StickyScopeRow {
   id: string;
   kind: "block" | "xml";
   label: string;
+  attrs?: string;
   role?: string;
   colorIdx?: string;
   hint?: string;
+  leftPx: number;
+  widthPx: number;
+  pushUpPx: number;
 }
 
 interface PromptInspectorProps {
@@ -27,7 +31,10 @@ interface PromptInspectorProps {
   highlightedBlockId?: string | null;
 }
 
+const STICKY_ROW_H = 26;
+const MAX_STICKY_ROWS = 6;
 const LONG_TEXT_PREVIEW_CHARS = 12_000;
+const LONG_PROMPT_TEXT_LIMIT = 120_000;
 
 function formatWireName(wire: CapturedTurn["wireFormat"]): string {
   if (wire === "anthropic") return "Anthropic Messages";
@@ -246,8 +253,8 @@ function BlockBody({
     return <div className="font-mono text-[12.5px] text-fg-muted">{text}</div>;
   }
 
-  const isLong = text.length > LONG_TEXT_PREVIEW_CHARS * 2 && !showFull;
-  const shown = isLong ? text.slice(0, LONG_TEXT_PREVIEW_CHARS * 2) : text;
+  const isLong = text.length > LONG_PROMPT_TEXT_LIMIT && !showFull;
+  const shown = isLong ? text.slice(0, LONG_PROMPT_TEXT_LIMIT) : text;
 
   return (
     <div className="flex flex-col gap-2">
@@ -274,7 +281,7 @@ export function PromptInspector({
   const [metaOpen, setMetaOpen] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
-  const [stickyScopes, setStickyScopes] = useState<StickyScopeItem[]>([]);
+  const [stickyScopes, setStickyScopes] = useState<StickyScopeRow[]>([]);
   const lastScopeSigRef = useRef("");
 
   useEffect(() => {
@@ -282,29 +289,38 @@ export function PromptInspector({
     if (!container) return;
 
     const computeScopes = () => {
-      const containerTop = container.getBoundingClientRect().top;
+      const containerRect = container.getBoundingClientRect();
       const elements = container.querySelectorAll<HTMLElement>("[data-si-scope-kind]");
-      const active: StickyScopeItem[] = [];
+      const active: StickyScopeRow[] = [];
       for (const el of elements) {
+        if (active.length >= MAX_STICKY_ROWS) break;
         const rect = el.getBoundingClientRect();
-        // Only show a scope once its opening header/tag is clipped above the viewport top while we're still inside it
-        if (rect.top < containerTop - 6 && rect.bottom > containerTop + 34) {
+        if (rect.height < STICKY_ROW_H * 1.6) continue;
+        const dockTop = containerRect.top + active.length * STICKY_ROW_H;
+        // Dock once opening tag/header scrolls past the bottom of the parent sticky stack,
+        // and unpin smoothly as the closing tag scrolls past this row.
+        if (rect.top < dockTop - 1 && rect.bottom > dockTop + 2) {
           const kind = el.dataset.siScopeKind === "xml" ? "xml" : "block";
           const id = el.dataset.siScopeId ?? el.id;
           const label = el.dataset.siScopeLabel ?? "";
           if (id && label) {
+            const pushUpPx = Math.min(0, Math.round(rect.bottom - (dockTop + STICKY_ROW_H)));
             active.push({
               id,
               kind,
               label,
+              attrs: el.dataset.siScopeAttrs,
               role: el.dataset.siScopeRole,
               colorIdx: el.dataset.siScopeColor,
               hint: el.dataset.siScopeHint,
+              leftPx: Math.max(0, Math.round(rect.left - containerRect.left)),
+              widthPx: Math.max(80, Math.round(rect.width)),
+              pushUpPx,
             });
           }
         }
       }
-      const sig = active.map(s => `${s.id}:${s.hint ?? ""}`).join("|");
+      const sig = active.map(s => `${s.id}:${s.leftPx}:${s.widthPx}:${s.pushUpPx}`).join("|");
       if (sig !== lastScopeSigRef.current) {
         lastScopeSigRef.current = sig;
         setStickyScopes(active);
@@ -313,21 +329,23 @@ export function PromptInspector({
 
     computeScopes();
     let raf = 0;
-    const onScroll = () => {
+    const scheduleCompute = () => {
       if (raf) return;
       raf = window.requestAnimationFrame(() => {
         raf = 0;
         computeScopes();
       });
     };
-    container.addEventListener("scroll", onScroll, { passive: true });
+    container.addEventListener("scroll", scheduleCompute, { passive: true });
+    window.addEventListener("resize", scheduleCompute, { passive: true });
     return () => {
-      container.removeEventListener("scroll", onScroll);
+      container.removeEventListener("scroll", scheduleCompute);
+      window.removeEventListener("resize", scheduleCompute);
       if (raf) window.cancelAnimationFrame(raf);
     };
   }, [scrollContainerRef, turn, collapsedBlocks, formatting]);
 
-  const jumpToScope = (scopeId: string) => {
+  const jumpToScope = (scopeId: string, rowIdx: number) => {
     const container = scrollContainerRef.current;
     if (!container) {
       onJumpToAnchor(scopeId);
@@ -342,7 +360,7 @@ export function PromptInspector({
     if (target) {
       const containerTop = container.getBoundingClientRect().top;
       const targetTop = target.getBoundingClientRect().top;
-      const offsetTop = Math.max(0, targetTop - containerTop + container.scrollTop - 36);
+      const offsetTop = Math.max(0, targetTop - containerTop + container.scrollTop - rowIdx * STICKY_ROW_H - 2);
       container.scrollTo({ top: offsetTop, behavior: "smooth" });
     } else {
       onJumpToAnchor(scopeId);
@@ -531,33 +549,77 @@ export function PromptInspector({
         )}
       </div>
 
-      {/* Main Scrollable Prompt Document with IDE-style Sticky Scope Breadcrumb */}
+      {/* Main Scrollable Prompt Document with VS Code-style Aligned Sticky Scroll */}
       <div className="si-prompt-viewport">
         {stickyScopes.length > 0 && (
-          <nav className="si-sticky-scope" aria-label={t("sessions.stickyScopeLabel")}>
-            {stickyScopes.map((scope, idx) => (
-              <span key={scope.id} className="si-sticky-item">
-                {idx > 0 && <span className="si-sticky-sep" aria-hidden>›</span>}
-                <button
-                  type="button"
-                  onClick={() => jumpToScope(scope.id)}
-                  className={cn(
-                    "si-sticky-crumb",
-                    scope.kind === "xml" && "si-sticky-crumb--xml",
-                    scope.kind === "xml" && scope.colorIdx !== undefined && `si-xml-c${scope.colorIdx}`,
-                  )}
-                  title={scope.hint ? `${scope.label} · ${scope.hint}` : scope.label}
+          <nav className="si-sticky-stack" aria-label={t("sessions.stickyScopeLabel")}>
+            {stickyScopes.map((scope, idx) => {
+              const rootScope = stickyScopes[0]!;
+              const ancestors = stickyScopes.slice(0, idx);
+              const tagDisplay = scope.kind === "xml" && scope.attrs
+                ? `<${scope.label.slice(1, -1)} ${scope.attrs}>`
+                : scope.label;
+              return (
+                <div
+                  key={scope.id}
+                  className="si-sticky-slot"
+                  style={{ height: `${STICKY_ROW_H}px` }}
                 >
-                  {scope.kind === "block" && scope.role && (
-                    <span className={cn("si-outline-dot", `si-outline-dot--${scope.role}`)} aria-hidden />
-                  )}
-                  <span className={scope.kind === "xml" ? "si-sticky-tag" : "si-sticky-block-label"}>
-                    {scope.label}
-                  </span>
-                  {scope.hint && <span className="si-sticky-hint">{scope.hint}</span>}
-                </button>
-              </span>
-            ))}
+                  <div
+                    className="si-sticky-line"
+                    style={{
+                      left: `${rootScope.leftPx}px`,
+                      width: `${rootScope.widthPx}px`,
+                      height: `${STICKY_ROW_H}px`,
+                      transform: scope.pushUpPx < 0 ? `translateY(${scope.pushUpPx}px)` : undefined,
+                    }}
+                  >
+                    {/* Pixel-aligned vertical border continuations for every ancestor scope */}
+                    {ancestors.map(anc => (
+                      <span
+                        key={anc.id}
+                        aria-hidden
+                        className={cn(
+                          "si-sticky-guide",
+                          anc.kind === "block" && anc.role && `si-sticky-guide--block-${anc.role}`,
+                          anc.kind === "xml" && anc.colorIdx !== undefined && `si-sticky-guide--xml si-xml-c${anc.colorIdx}`,
+                        )}
+                        style={{ left: `${Math.max(0, anc.leftPx - rootScope.leftPx)}px` }}
+                      />
+                    ))}
+
+                    <button
+                      type="button"
+                      onClick={() => jumpToScope(scope.id, idx)}
+                      className={cn(
+                        "si-sticky-row-btn",
+                        scope.kind === "block" && scope.role && `si-sticky-row-btn--block-${scope.role}`,
+                        scope.kind === "xml" && "si-sticky-row-btn--xml",
+                        scope.kind === "xml" && scope.colorIdx !== undefined && `si-xml-c${scope.colorIdx}`,
+                      )}
+                      style={{
+                        left: `${Math.max(0, scope.leftPx - rootScope.leftPx)}px`,
+                        width: `${scope.widthPx}px`,
+                      }}
+                      title={scope.hint ? `${tagDisplay} · ${scope.hint}` : tagDisplay}
+                    >
+                      {scope.kind === "block" && scope.role && (
+                        <span className={cn("si-outline-dot", `si-outline-dot--${scope.role}`)} aria-hidden />
+                      )}
+                      <span className={scope.kind === "xml" ? "si-sticky-tag" : "si-sticky-block-label"}>
+                        {scope.label}
+                      </span>
+                      {scope.kind === "xml" && scope.attrs && (
+                        <span className="si-sticky-attrs">{scope.attrs}</span>
+                      )}
+                      {scope.hint && (!scope.attrs || !scope.attrs.includes(scope.hint)) && (
+                        <span className="si-sticky-hint">· {scope.hint}</span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </nav>
         )}
 

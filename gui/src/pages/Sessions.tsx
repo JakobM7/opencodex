@@ -448,9 +448,27 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     setActiveAnchorId(anchorId);
     window.requestAnimationFrame(() => {
       const container = promptScrollRef.current;
-      const target = container?.querySelector<HTMLElement>(`#${CSS.escape(anchorId)}`)
-        ?? document.getElementById(anchorId);
-      if (target) {
+      let target: HTMLElement | null;
+      try {
+        target = container?.querySelector<HTMLElement>(`#${CSS.escape(anchorId)}`) ?? document.getElementById(anchorId);
+      } catch {
+        target = document.getElementById(anchorId);
+      }
+      if (!target) return;
+      if (container) {
+        // Count ancestor scopes so the target lands cleanly below any docked parent sticky rows
+        let ancestorScopes = 0;
+        let cur = target.parentElement;
+        while (cur && cur !== container) {
+          if (cur.dataset.siScopeKind) ancestorScopes++;
+          cur = cur.parentElement;
+        }
+        const stickyPad = ancestorScopes * 26 + 8;
+        const containerTop = container.getBoundingClientRect().top;
+        const targetTop = target.getBoundingClientRect().top;
+        const nextTop = Math.max(0, targetTop - containerTop + container.scrollTop - stickyPad);
+        container.scrollTo({ top: nextTop, behavior: "smooth" });
+      } else {
         target.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     });
