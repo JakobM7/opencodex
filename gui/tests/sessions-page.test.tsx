@@ -5,6 +5,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
 import { resolveAppHashChange } from "../src/app-routing";
 import { MarkdownBlockBody } from "../src/components/session-inspector/MarkdownBlockBody";
+import {
+  decideTurnSwitchScroll,
+  loadSessionViewState,
+  resetSessionViewMemoryForTests,
+  saveSessionViewState,
+} from "../src/components/session-inspector/scroll-memory";
+import type { CapturedTurn } from "../src/components/session-inspector/api";
 import Sessions from "../src/pages/Sessions";
 
 const globals = ["document", "window", "navigator", "localStorage", "HTMLElement", "Node", "Element", "IS_REACT_ACT_ENVIRONMENT"] as const;
@@ -26,6 +33,7 @@ beforeEach(() => {
     Element: { configurable: true, value: testWindow.Element },
   });
   testWindow.localStorage.setItem("ocx-lang", "en");
+  resetSessionViewMemoryForTests();
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 });
 
@@ -119,6 +127,23 @@ describe("Sessions page", () => {
           wireHash: "w2",
         },
       ],
+      responseBlocks: [
+        {
+          id: "resp-0",
+          index: 0,
+          section: "response",
+          sectionIndex: 0,
+          kind: "assistant",
+          role: "assistant",
+          label: "Assistant",
+          text: "Prompt caching reuses exact token prefixes.",
+          preview: "Prompt caching reuses exact token prefixes.",
+          estimatedTokens: 120,
+          cumulativeEstimatedTokens: 120,
+          contentHash: "r1",
+          wireHash: "r1",
+        },
+      ],
       divergence: {
         status: "diverged",
         parentTurnId: "turn-1",
@@ -190,13 +215,26 @@ describe("Sessions page", () => {
     await act(async () => { sessionBtn!.click(); });
     await act(async () => { await new Promise(r => setTimeout(r, 20)); });
 
-    // Verify all 3 columns: Tree, Prompt Inspector (with divergence + cutoff), and Right Outline!
+    // Verify all 4 columns: Collapsible Sessions Rail, Tree, Prompt+Response Inspector, and Right Outline!
+    expect(host.querySelector(".si-col-sessions")).not.toBeNull();
     expect(host.querySelector(".si-col-tree")).not.toBeNull();
     expect(host.querySelector(".si-col-main")).not.toBeNull();
     expect(host.querySelector(".si-col-outline")).not.toBeNull();
     expect(host.querySelector(".si-divergence-banner")?.textContent).toContain("Cache prefix diverged");
     expect(host.querySelector(".si-cutoff-line")?.textContent).toContain("2000");
     expect(host.querySelector(".si-col-outline")?.textContent).toContain("Working principles");
+    expect(host.querySelector(".si-response-divider")).not.toBeNull();
+    expect(host.querySelector(".si-col-main")?.textContent).toContain("Prompt caching reuses exact token prefixes.");
+
+    // Collapse & re-expand the compact Sessions sidebar
+    const collapseBtn = host.querySelector<HTMLButtonElement>(".si-rail-collapse-btn");
+    expect(collapseBtn).not.toBeNull();
+    await act(async () => { collapseBtn!.click(); });
+    expect(host.querySelector(".si-col-sessions--collapsed")).not.toBeNull();
+    const expandBtn = host.querySelector<HTMLButtonElement>(".si-rail-expand-btn");
+    expect(expandBtn).not.toBeNull();
+    await act(async () => { expandBtn!.click(); });
+    expect(host.querySelector(".si-col-sessions--collapsed")).toBeNull();
   });
 
   test("renders blockquotes, GFM tables, syntax-highlighted code blocks, and color-paired XML tags with toggleable formatting", async () => {
@@ -284,5 +322,67 @@ describe("Sessions page", () => {
     const resolved = resolveAppHashChange("sessions?session=conv-123");
     expect(resolved.page).toBe("sessions");
     expect(resolved.replaceTo).toBeNull();
+  });
+
+  test("preserves scroll position across unchanged prefix turns and jumps to earlier context changes", () => {
+    const makeTurn = (id: string, texts: string[]): CapturedTurn => ({
+      id,
+      turnNumber: 1,
+      timestamp: Date.now(),
+      inFlight: false,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      wireFormat: "anthropic",
+      payloadSource: "outbound",
+      requestMetadata: {},
+      settingsSnapshot: {},
+      settingsFingerprint: "fp",
+      totalEstimatedTokens: 1000,
+      divergence: { status: "append-only", sharedPrefixBlocks: texts.length, parentTotalBlocks: texts.length, overlapRatio: 1 },
+      cacheCutoff: { cachedTokens: 0, confidence: "none", breakpointBlockIndices: [] },
+      tree: { parentTurnId: null, branchId: "main", branchDepth: 0, isBranchPoint: false },
+      blocks: texts.map((text, index) => ({
+        id: `blk-${index}`,
+        index,
+        section: index === 0 ? "system" : "messages",
+        sectionIndex: index,
+        kind: index === 0 ? "system" : "user",
+        label: index === 0 ? "System" : "User",
+        text,
+        preview: text.slice(0, 40),
+        estimatedTokens: 100,
+        cumulativeEstimatedTokens: (index + 1) * 100,
+        contentHash: `hash-${text}`,
+        wireHash: `wire-${text}`,
+      })),
+    });
+
+    const t1 = makeTurn("t1", ["System prompt v1", "First user question", "Follow-up message"]);
+    const t2Append = makeTurn("t2", ["System prompt v1", "First user question", "Follow-up message", "New turn appended"]);
+    const t3ChangedSystem = makeTurn("t3", ["Completely rewritten system prompt with new rules and sections", "First user question", "Follow-up message"]);
+
+    // Append-only next turn keeps scroll at blk-2 (+48px)
+    const keep = decideTurnSwitchScroll(t1, t2Append, { scrollTop: 640, anchorId: "blk-2", anchorOffsetTop: 48 });
+    expect(keep).toEqual({ kind: "preserve", anchorId: "blk-2", anchorOffsetTop: 48, scrollTop: 640 });
+
+    // Significant change in blk-0 BEFORE current scroll position (blk-2) jumps up to blk-0
+    const jump = decideTurnSwitchScroll(t1, t3ChangedSystem, { scrollTop: 640, anchorId: "blk-2", anchorOffsetTop: 48 });
+    expect(jump).toEqual({ kind: "jump-to-change", blockId: "blk-0", blockIndex: 0 });
+
+    // Per-session view state persists and restores across navigation
+    saveSessionViewState("sess-mem-1", {
+      selectedTurnId: "t2",
+      followLatestTurn: false,
+      scrollTop: 520,
+      anchorId: "blk-1",
+      anchorOffsetTop: 32,
+      collapsedBlocks: ["blk-0"],
+    });
+    resetSessionViewMemoryForTests();
+    const restored = loadSessionViewState("sess-mem-1");
+    expect(restored?.selectedTurnId).toBe("t2");
+    expect(restored?.scrollTop).toBe(520);
+    expect(restored?.anchorId).toBe("blk-1");
+    expect(restored?.collapsedBlocks).toEqual(["blk-0"]);
   });
 });

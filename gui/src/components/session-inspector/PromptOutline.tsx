@@ -28,7 +28,12 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
   const divergentIdx = diverged ? turn.divergence.firstDivergentBlockIndex : undefined;
   const cutoffIdx = turn.cacheCutoff.estimatedCutoffBlockIndex;
   const cachedTokens = turn.cacheCutoff.cachedTokens;
-  const maxBlockTokens = Math.max(1, ...turn.blocks.map(b => b.estimatedTokens));
+  const responseBlocks = turn.responseBlocks ?? [];
+  const maxBlockTokens = Math.max(
+    1,
+    ...turn.blocks.map(b => b.estimatedTokens),
+    ...responseBlocks.map(b => b.estimatedTokens),
+  );
 
   return (
     <aside className="si-col si-col-outline" aria-label={t("sessions.outlineTitle")}>
@@ -39,8 +44,8 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
         </span>
       </div>
 
-      {/* Quick Jump Actions for Cache Break & Cutoff */}
-      {(divergentIdx !== undefined || (cutoffIdx !== undefined && cachedTokens > 0)) && (
+      {/* Quick Jump Actions for Cache Break, Cutoff, and Model Response */}
+      {(divergentIdx !== undefined || (cutoffIdx !== undefined && cachedTokens > 0) || responseBlocks.length > 0) && (
         <div className="si-outline-jumps">
           {divergentIdx !== undefined && turn.blocks[divergentIdx] && (
             <button
@@ -58,6 +63,15 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
               onClick={() => onJumpToAnchor("si-cache-cutoff-marker")}
             >
               {t("sessions.jumpToCutoff")}
+            </button>
+          )}
+          {responseBlocks.length > 0 && (
+            <button
+              type="button"
+              className="si-mini-btn si-mini-btn--response"
+              onClick={() => onJumpToAnchor(responseBlocks[0]!.id)}
+            >
+              {t("sessions.jumpToResponse")}
             </button>
           )}
         </div>
@@ -194,6 +208,79 @@ export function PromptOutline({ turn, activeAnchorId, onJumpToAnchor }: PromptOu
                     <span className="si-outline-cutoff-text">~{formatTokens(cachedTokens, locale)}</span>
                     <span className="si-outline-cutoff-rule" />
                   </div>
+                )}
+              </li>
+            );
+          })}
+
+          {responseBlocks.length > 0 && (
+            <li className="si-outline-response-divider">
+              <span className="si-outline-response-rule" />
+              <span className="si-outline-response-text">{t("sessions.responseOutputBadge")}</span>
+              <span className="si-outline-response-rule" />
+            </li>
+          )}
+
+          {responseBlocks.map(block => {
+            const hasHeadings = (block.headings?.length ?? 0) > 0;
+            const isGroupCollapsed = collapsedGroups.has(block.id);
+            const isActive = activeAnchorId === block.id
+              || (block.headings?.some(h => h.id === activeAnchorId) ?? false);
+            const widthPct = Math.min(100, Math.max(4, Math.round((block.estimatedTokens / maxBlockTokens) * 100)));
+
+            return (
+              <li key={block.id} className="si-outline-node">
+                <div className={cn("si-outline-row", isActive && "si-outline-row--active")}>
+                  {hasHeadings ? (
+                    <button
+                      type="button"
+                      className="si-outline-chevron"
+                      onClick={() => toggleGroup(block.id)}
+                      aria-expanded={!isGroupCollapsed}
+                      aria-label={block.label}
+                    >
+                      <IconChevron className={cn("size-3 transition-transform", !isGroupCollapsed && "rotate-90")} />
+                    </button>
+                  ) : (
+                    <span className="si-outline-spacer" aria-hidden />
+                  )}
+
+                  <button
+                    type="button"
+                    className="si-outline-link"
+                    onClick={() => onJumpToAnchor(block.id)}
+                    title={block.preview}
+                  >
+                    <span className={cn("si-outline-dot", `si-outline-dot--${block.kind}`)} aria-hidden />
+                    <span className="si-outline-label">{block.label}</span>
+                    <span className="si-outline-tok">{formatTokens(block.estimatedTokens, locale)}</span>
+                  </button>
+
+                  <span aria-hidden className="si-outline-bar si-outline-bar--response" style={{ width: `${widthPct}%` }} />
+                </div>
+
+                {hasHeadings && !isGroupCollapsed && (
+                  <ul className="si-outline-sublist">
+                    {block.headings!.map(heading => (
+                      <li key={heading.id}>
+                        <button
+                          type="button"
+                          className={cn(
+                            "si-outline-sublink",
+                            `si-outline-lvl-${heading.level}`,
+                            activeAnchorId === heading.id && "si-outline-sublink--active",
+                          )}
+                          onClick={() => onJumpToAnchor(heading.id, block.id)}
+                          title={heading.title}
+                        >
+                          <span className="truncate">{heading.title}</span>
+                          {heading.estimatedTokens > 0 && (
+                            <span className="si-outline-tok">{formatTokens(heading.estimatedTokens, locale)}</span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
                 )}
               </li>
             );

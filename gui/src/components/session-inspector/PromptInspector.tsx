@@ -15,6 +15,7 @@ interface PromptInspectorProps {
   onToggleBlock: (blockId: string) => void;
   onJumpToAnchor: (anchorId: string) => void;
   formatting?: SessionFormattingOptions;
+  highlightedBlockId?: string | null;
 }
 
 const LONG_TEXT_PREVIEW_CHARS = 12_000;
@@ -258,6 +259,7 @@ export function PromptInspector({
   onToggleBlock,
   onJumpToAnchor,
   formatting = DEFAULT_SESSION_FORMATTING,
+  highlightedBlockId = null,
 }: PromptInspectorProps) {
   const { t, locale } = useI18n();
   const [metaOpen, setMetaOpen] = useState(false);
@@ -464,6 +466,7 @@ export function PromptInspector({
                     `si-block--${block.kind}`,
                     isDivergent && "si-block--diverged",
                     block.cacheControl && "si-block--cached-bp",
+                    highlightedBlockId === block.id && "si-block--jump-flash",
                   )}
                 >
                   <header className="si-block-head">
@@ -541,6 +544,66 @@ export function PromptInspector({
               </div>
             );
           })}
+
+          {/* Captured Model Response (Thinking, Assistant text, Tool calls) for this turn */}
+          {turn.responseBlocks && turn.responseBlocks.length > 0 && (
+            <>
+              <div id="si-response-section" data-si-anchor="si-response-section" className="si-response-divider" role="separator">
+                <span className="si-response-rule" aria-hidden />
+                <span className="si-response-label">
+                  {t("sessions.responseSectionLabel", { count: turn.responseBlocks.length })}
+                </span>
+                <span className="si-response-rule" aria-hidden />
+              </div>
+
+              {turn.responseBlocks.map(block => {
+                const isCollapsed = collapsedBlocks.has(block.id);
+                return (
+                  <div key={block.id} className="si-block-wrapper">
+                    <article
+                      id={block.id}
+                      data-si-anchor={block.id}
+                      className={cn(
+                        "si-block si-block--response",
+                        `si-block--${block.kind}`,
+                        highlightedBlockId === block.id && "si-block--jump-flash",
+                      )}
+                    >
+                      <header className="si-block-head">
+                        <button
+                          type="button"
+                          className="si-block-toggle"
+                          aria-expanded={!isCollapsed}
+                          onClick={() => onToggleBlock(block.id)}
+                        >
+                          <IconChevron className={cn("size-3.5 shrink-0 transition-transform", !isCollapsed && "rotate-90")} />
+                          <span className="si-block-role">{block.label}</span>
+                          {block.toolCallId && (
+                            <code className="text-[11px] font-normal text-fg-subtle">{block.toolCallId.slice(0, 14)}</code>
+                          )}
+                        </button>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="si-pill si-pill--response si-pill--xs">
+                            {t("sessions.responseOutputBadge")}
+                          </span>
+                          <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
+                            ~{formatTokens(block.estimatedTokens, locale)}
+                          </span>
+                        </div>
+                      </header>
+
+                      {!isCollapsed && (
+                        <div className="si-block-body">
+                          <BlockBody block={block} formatting={formatting} />
+                        </div>
+                      )}
+                    </article>
+                  </div>
+                );
+              })}
+            </>
+          )}
         </div>
       </div>
     </section>

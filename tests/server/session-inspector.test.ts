@@ -19,6 +19,12 @@ import {
   resetSessionInspectorForTests,
   updateSessionInspectorSettings,
 } from "../../src/session-inspector";
+import {
+  recordSessionInspectorPayload,
+  wrapSessionInspectorResponse,
+  type SessionInspectorLogContext,
+} from "../../src/session-inspector/request-log-hook";
+import { parseResponseJsonToBlocks, SseResponseAccumulator } from "../../src/session-inspector/response-capture";
 import { handleSessionInspectorRoutes } from "../../src/server/management/session-inspector-routes";
 import type { ManagementContext } from "../../src/server/management/context";
 import type { OcxConfig } from "../../src/types";
@@ -329,5 +335,83 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     expect(deleteCapturedSession("conv-alpha")).toBe(false);
     expect(clearCapturedSessions()).toBe(0);
     expect(getSessionInspectorSettingsState().sessionCount).toBe(0);
+  });
+
+  test("captures final model response (thinking, assistant text, tool calls) across SSE and JSON protocols", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+
+    // 1. OpenAI Responses SSE (streaming final turn with reasoning + tool call + assistant answer)
+    const logCtx: SessionInspectorLogContext = {
+      provider: "openai",
+      model: "gpt-5.4",
+      client: "pi",
+      conversationId: "conv-resp-final",
+    };
+    recordSessionInspectorPayload(logCtx, {
+      body: { model: "gpt-5.4", instructions: "Be helpful", input: [{ role: "user", content: "Ping google" }] },
+      wireFormatHint: "openai-responses",
+      payloadSource: "outbound",
+    });
+
+    const ssePayload = [
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "reasoning", summary: [{ type: "summary_text", text: "Let us run ping." }] },
+            { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: '{"command":"ping -n 1 google.com"}' },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "Ping succeeded in 12ms." }] },
+          ],
+        },
+      })}\n\n`,
+    ].join("");
+    const rawResp = new Response(
+      new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(new TextEncoder().encode(ssePayload));
+          ctrl.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } },
+    );
+
+    const wrapped = wrapSessionInspectorResponse(logCtx, rawResp, "openai-responses");
+    const clientReceived = await wrapped.text();
+    expect(clientReceived).toBe(ssePayload);
+
+    const detail = getCapturedSessionDetail("conv-resp-final");
+    expect(detail?.selectedTurn?.responseBlocks?.length).toBe(3);
+    expect(detail?.selectedTurn?.responseBlocks?.[0]?.kind).toBe("thinking");
+    expect(detail?.selectedTurn?.responseBlocks?.[1]?.kind).toBe("tool-call");
+    expect(detail?.selectedTurn?.responseBlocks?.[1]?.toolName).toBe("bash");
+    expect(detail?.selectedTurn?.responseBlocks?.[2]?.kind).toBe("assistant");
+    expect(detail?.selectedTurn?.responseBlocks?.[2]?.text).toContain("Ping succeeded in 12ms.");
+
+    // 2. Anthropic SSE accumulator (thinking + tool_use + text)
+    const antAcc = new SseResponseAccumulator("anthropic");
+    antAcc.push(`data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } })}\n\n`);
+    antAcc.push(`data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Step 1" } })}\n\n`);
+    antAcc.push(`data: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_9", name: "read_file", input: {} } })}\n\n`);
+    antAcc.push(`data: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":"README.md"}' } })}\n\n`);
+    antAcc.push(`data: ${JSON.stringify({ type: "content_block_start", index: 2, content_block: { type: "text", text: "" } })}\n\n`);
+    antAcc.push(`data: ${JSON.stringify({ type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Done." } })}\n\n`);
+    const antBlocks = antAcc.finish(true);
+    expect(antBlocks.map(b => b.kind)).toEqual(["thinking", "tool-call", "assistant"]);
+    expect(antBlocks[1]?.toolName).toBe("read_file");
+    expect(antBlocks[2]?.text).toBe("Done.");
+
+    // 3. OpenAI Chat JSON extractor
+    const chatBlocks = parseResponseJsonToBlocks({
+      choices: [{
+        message: {
+          role: "assistant",
+          reasoning_content: "Thinking through answer",
+          content: "Final answer here",
+          tool_calls: [{ id: "tc_1", type: "function", function: { name: "search", arguments: '{"q":"ocx"}' } }],
+        },
+      }],
+    }, "openai-chat", true);
+    expect(chatBlocks.map(b => b.kind)).toEqual(["thinking", "assistant", "tool-call"]);
+    expect(chatBlocks[2]?.toolName).toBe("search");
   });
 });

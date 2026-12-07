@@ -68,6 +68,7 @@ let loadedConfigDir: string | null = null;
 let cachedSettings: SessionInspectorSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 const sessions = new Map<string, StoredSession>();
 const pendingByRequestId = new Map<string, PendingTurnCapture>();
+const turnSessionIndex = new Map<string, string>();
 const fallbackSessionIndex = new Map<string, { sessionId: string; lastSeenAt: number }>();
 
 function inspectorDir(): string {
@@ -292,6 +293,11 @@ function isSessionActive(session: StoredSession, now: number): boolean {
 function summarizeTurn(turn: CapturedTurn): CapturedTurnSummary {
   const cachedTokens = turn.usage?.cacheReadInputTokens ?? turn.usage?.cachedInputTokens;
   const lastUser = [...turn.blocks].reverse().find(b => b.kind === "user" && b.preview);
+  const respBlocks = turn.responseBlocks ?? [];
+  const respToolCount = respBlocks.filter(b => b.kind === "tool-call").length;
+  const respAssistant = respBlocks.find(b => b.kind === "assistant" && b.preview);
+  const respFallback = respBlocks.find(b => b.preview);
+  const responsePreview = respAssistant?.preview ?? respFallback?.preview;
   return {
     id: turn.id,
     turnNumber: turn.turnNumber,
@@ -315,6 +321,8 @@ function summarizeTurn(turn: CapturedTurn): CapturedTurnSummary {
     divergence: turn.divergence,
     tree: turn.tree,
     ...(lastUser?.preview ? { lastUserPreview: lastUser.preview } : {}),
+    ...(responsePreview ? { responsePreview } : {}),
+    ...(respToolCount > 0 ? { responseToolCount: respToolCount } : {}),
   };
 }
 
@@ -587,9 +595,14 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
     if (input.client && !session.client) session.client = input.client;
     session.title = deriveSessionTitle(session.turns, session.id);
     pendingByRequestId.set(input.requestId, { requestId: input.requestId, sessionId, turnId: turn.id });
+    turnSessionIndex.set(turn.id, sessionId);
     if (pendingByRequestId.size > 1024) {
       const oldestKey = pendingByRequestId.keys().next().value;
       if (oldestKey) pendingByRequestId.delete(oldestKey);
+    }
+    if (turnSessionIndex.size > 1024) {
+      const oldestKey = turnSessionIndex.keys().next().value;
+      if (oldestKey) turnSessionIndex.delete(oldestKey);
     }
     enforceRetention();
     persistSession(session);
@@ -650,6 +663,38 @@ export function finalizeSessionTurn(input: FinalizeTurnInput): void {
     persistSession(session);
   } catch {
     /* capture diagnostics must never affect request handling */
+  }
+}
+
+export function shouldRedactSessionInspectorSecrets(): boolean {
+  loadFromDiskIfNeeded();
+  return cachedSettings.redactSecrets;
+}
+
+/** Attach captured model output blocks (thinking, assistant text, tool calls) to a turn. */
+export function attachSessionTurnResponse(turnId: string, responseBlocks: CapturedTurn["blocks"]): void {
+  if (!isSessionInspectorEnabled() || responseBlocks.length === 0) return;
+  try {
+    loadFromDiskIfNeeded();
+    let sessionId = turnSessionIndex.get(turnId) ?? pendingByRequestId.get(turnId)?.sessionId;
+    if (!sessionId) {
+      for (const candidate of sessions.values()) {
+        if (candidate.turns.some(t => t.id === turnId)) {
+          sessionId = candidate.id;
+          break;
+        }
+      }
+    }
+    if (!sessionId) return;
+    const session = sessions.get(sessionId);
+    if (!session) return;
+    const turn = session.turns.find(t => t.id === turnId);
+    if (!turn) return;
+    turn.responseBlocks = responseBlocks;
+    session.lastActivityAt = Math.max(session.lastActivityAt, Date.now());
+    persistSession(session);
+  } catch {
+    /* response capture diagnostics must never affect request handling */
   }
 }
 
@@ -719,6 +764,7 @@ export function clearCapturedSessions(): number {
   }
   sessions.clear();
   pendingByRequestId.clear();
+  turnSessionIndex.clear();
   fallbackSessionIndex.clear();
   return count;
 }
@@ -728,6 +774,7 @@ export function resetSessionInspectorForTests(): void {
   loadedConfigDir = null;
   sessions.clear();
   pendingByRequestId.clear();
+  turnSessionIndex.clear();
   fallbackSessionIndex.clear();
   cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 }

@@ -1,10 +1,21 @@
 /**
- * Thin request-log bridge for Session Inspector capture.
+ * Thin request/response bridge for Session Inspector capture.
  * Keeps `src/server/request-log.ts` and transport dispatchers compact while
- * correlating outbound/inbound captures to `writeFinalRequestLog` via `logCtx`.
+ * correlating outbound/inbound prompts and streaming/JSON model responses via `logCtx`.
  */
 import { randomUUID } from "node:crypto";
-import { captureSessionTurn, finalizeSessionTurn, isSessionInspectorEnabled } from "./store";
+import {
+  attachSessionTurnResponse,
+  captureSessionTurn,
+  finalizeSessionTurn,
+  isSessionInspectorEnabled,
+  shouldRedactSessionInspectorSecrets,
+} from "./store";
+import {
+  parseResponseJsonToBlocks,
+  SseResponseAccumulator,
+  type ResponseCaptureProtocol,
+} from "./response-capture";
 import type { CapturedTurnUsage } from "./types";
 
 export interface SessionInspectorLogContext {
@@ -16,6 +27,7 @@ export interface SessionInspectorLogContext {
   conversationId?: string;
   firstOutputMs?: number;
   sessionInspectorTurnId?: string;
+  sessionInspectorResponseWrapped?: boolean;
 }
 
 export function recordSessionInspectorPayload(
@@ -68,4 +80,100 @@ export function finalizeSessionInspectorLog(
     ...(logCtx.firstOutputMs !== undefined ? { firstOutputMs: logCtx.firstOutputMs } : {}),
     ...(input.usage ? { usage: input.usage } : {}),
   });
+}
+
+/**
+ * Tap a client-facing LLM HTTP Response (SSE stream or JSON) to capture the model's
+ * thinking, assistant text, and tool calls onto the turn recorded in `logCtx`.
+ *
+ * Returns `response` untouched in O(1) whenever Session Inspector is disabled or no turn
+ * was captured for this request.
+ */
+export function wrapSessionInspectorResponse(
+  logCtx: SessionInspectorLogContext,
+  response: Response,
+  protocol: ResponseCaptureProtocol,
+): Response {
+  const turnId = logCtx.sessionInspectorTurnId;
+  if (
+    !turnId
+    || logCtx.sessionInspectorResponseWrapped
+    || !isSessionInspectorEnabled()
+    || response.status < 200
+    || response.status >= 300
+    || !response.body
+  ) {
+    return response;
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const redact = shouldRedactSessionInspectorSecrets();
+
+  if (contentType.includes("application/json")) {
+    logCtx.sessionInspectorResponseWrapped = true;
+    try {
+      const cloned = response.clone();
+      void cloned.text().then(raw => {
+        try {
+          const parsed = JSON.parse(raw);
+          const blocks = parseResponseJsonToBlocks(parsed, protocol, redact);
+          if (blocks.length > 0) attachSessionTurnResponse(turnId, blocks);
+        } catch { /* ignore malformed JSON */ }
+      }).catch(() => {});
+    } catch { /* response body already locked/used */ }
+    return response;
+  }
+
+  if (contentType.includes("text/event-stream")) {
+    logCtx.sessionInspectorResponseWrapped = true;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const accumulator = new SseResponseAccumulator(protocol);
+    let flushed = false;
+
+    const flushAccumulated = () => {
+      if (flushed) return;
+      flushed = true;
+      try {
+        const tail = decoder.decode();
+        if (tail) accumulator.push(tail);
+        const blocks = accumulator.finish(redact);
+        if (blocks.length > 0) attachSessionTurnResponse(turnId, blocks);
+      } catch { /* capture must never disrupt stream */ }
+    };
+
+    const tapped = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            flushAccumulated();
+            controller.close();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+            try {
+              accumulator.push(decoder.decode(value, { stream: true }));
+            } catch { /* diagnostics only */ }
+          }
+        } catch (err) {
+          flushAccumulated();
+          controller.error(err);
+        }
+      },
+      cancel(reason) {
+        flushAccumulated();
+        return reader.cancel(reason);
+      },
+    });
+
+    return new Response(tapped, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+
+  return response;
 }

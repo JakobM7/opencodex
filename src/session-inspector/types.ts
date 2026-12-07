@@ -13,7 +13,7 @@ export type WireFormat =
   | "google"
   | "generic";
 
-export type PromptBlockSection = "tools" | "system" | "instructions" | "messages";
+export type PromptBlockSection = "tools" | "system" | "instructions" | "messages" | "response";
 
 export type PromptBlockKind =
   | "tool-definitions"
@@ -161,6 +161,8 @@ export interface CapturedTurn {
   settingsSnapshot: Record<string, unknown>;
   settingsFingerprint: string;
   blocks: PromptBlock[];
+  /** Model output blocks (thinking, assistant text, tool calls) returned for this turn. */
+  responseBlocks?: PromptBlock[];
   totalEstimatedTokens: number;
   divergence: PrefixDivergence;
   cacheCutoff: CacheCutoffEstimate;
@@ -193,6 +195,8 @@ export interface CapturedTurnSummary {
   divergence: PrefixDivergence;
   tree: TurnTreePosition;
   lastUserPreview?: string;
+  responsePreview?: string;
+  responseToolCount?: number;
 }
 
 export interface SessionSummary {
