@@ -4769,6 +4769,7 @@ export const ko: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "스레드 델타 · +{added} 신규",
   "sessions.threadDeltaTooltip": "전체 컨텍스트 복원됨: 서버 스레드에서 {inherited}개 블록 상속 + 이번 턴에서 {added}개 신규 전송.",
   "sessions.deltaNewBadge": "이번 턴 신규",
+  "sessions.subagentBadge": "서브에이전트",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

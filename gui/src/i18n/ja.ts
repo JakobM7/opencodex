@@ -4769,6 +4769,7 @@ export const ja: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "スレッド差分 · +{added} 件",
   "sessions.threadDeltaTooltip": "完全なコンテキストを再構築しました: サーバースレッドから {inherited} ブロックを継承 + このターンで {added} 件を新規送信。",
   "sessions.deltaNewBadge": "このターンで新規",
+  "sessions.subagentBadge": "サブエージェント",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

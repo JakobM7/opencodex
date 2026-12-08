@@ -4770,6 +4770,7 @@ export const tr: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "İş parçacığı farkı · +{added} yeni",
   "sessions.threadDeltaTooltip": "Tam bağlam yeniden oluşturuldu: sunucu iş parçacığından {inherited} blok devralındı + bu turda {added} yeni blok gönderildi.",
   "sessions.deltaNewBadge": "Bu turda yeni",
+  "sessions.subagentBadge": "Alt ajan",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

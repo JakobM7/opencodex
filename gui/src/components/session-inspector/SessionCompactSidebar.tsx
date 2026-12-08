@@ -126,6 +126,11 @@ export function SessionCompactSidebar({
                       <span className="truncate text-[12px] font-medium text-fg">
                         {session.title}
                       </span>
+                      {session.isSubagent && (
+                        <span className="si-pill si-pill--subtle si-pill--xs shrink-0">
+                          {t("sessions.subagentBadge")}
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-1.5 pl-3 text-[10.5px] text-fg-subtle tabular-nums">
                       <span className="truncate font-mono">

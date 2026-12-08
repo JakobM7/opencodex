@@ -147,6 +147,11 @@ export function SessionList({
                         <span className="truncate text-[13.5px] font-semibold text-fg">
                           {session.title}
                         </span>
+                        {session.isSubagent && (
+                          <span className="si-pill si-pill--subtle si-pill--xs shrink-0">
+                            {t("sessions.subagentBadge")}
+                          </span>
+                        )}
                         {session.active && (
                           <span className="si-pill si-pill--active">
                             {session.inFlightCount > 0 ? t("sessions.statusStreaming") : t("sessions.statusActive")}

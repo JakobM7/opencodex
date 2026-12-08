@@ -4781,6 +4781,7 @@ export const en = {
   "sessions.threadDeltaBadge": "Thread delta · +{added} new",
   "sessions.threadDeltaTooltip": "Reconstructed full context: {inherited} blocks inherited from server thread + {added} newly sent in this turn.",
   "sessions.deltaNewBadge": "New in turn",
+  "sessions.subagentBadge": "Subagent",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

@@ -883,4 +883,122 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     expect(repaired?.selectedTurn?.divergence.status).toBe("append-only");
     expect(repaired?.selectedTurn?.tree.branchId).toBe("main");
   });
+
+  test("separates Codex subagents by thread-id, keeps turnNumber monotonic past cap, and ignores ephemeral Responses message IDs", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true, maxTurnsPerSession: 10 });
+
+    const sharedSessionId = "01a2546f-521e-7132-82d7-de0ee82fcc82";
+    const subThreadId = "01a25470-4d7b-7a53-a391-b9b4dc6da6b4";
+
+    // Parent turn 1 (with additional_tools and an ephemeral item id)
+    captureSessionTurn({
+      requestId: "codex-p1",
+      conversationId: "conv-codex-parent",
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      client: "codex_desktop",
+      wireFormatHint: "openai-responses",
+      payloadSource: "outbound",
+      headers: { "session_id": sharedSessionId, "thread-id": sharedSessionId },
+      body: {
+        model: "gpt-6.2-sol",
+        prompt_cache_key: sharedSessionId,
+        input: [
+          {
+            type: "additional_tools",
+            role: "developer",
+            tools: [{ type: "namespace", name: "functions", tools: [{ type: "custom", name: "exec", description: "Run JS" }] }],
+          },
+          { type: "message", id: "msg_ephemeral_1", status: "completed", role: "developer", content: [{ type: "input_text", text: "You are Codex." }] },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "Parent task step 1" }] },
+        ],
+      },
+    });
+
+    // Subagent turn 1 (shares session_id & prompt_cache_key, DIFFERENT thread-id!)
+    captureSessionTurn({
+      requestId: "codex-s1",
+      conversationId: "conv-codex-parent",
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      client: "codex_desktop",
+      wireFormatHint: "openai-responses",
+      payloadSource: "outbound",
+      headers: { "session_id": sharedSessionId, "thread-id": subThreadId },
+      body: {
+        model: "gpt-6.2-sol",
+        prompt_cache_key: sharedSessionId,
+        input: [
+          { type: "message", role: "developer", content: [{ type: "input_text", text: "You are Codex." }] },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "Subagent worker task 1" }] },
+        ],
+      },
+    });
+
+    // Parent turn 2 (different ephemeral msg id on developer message, must NOT report message-edited!)
+    captureSessionTurn({
+      requestId: "codex-p2",
+      conversationId: "conv-codex-parent",
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      client: "codex_desktop",
+      wireFormatHint: "openai-responses",
+      payloadSource: "outbound",
+      headers: { "session_id": sharedSessionId, "thread-id": sharedSessionId },
+      body: {
+        model: "gpt-6.2-sol",
+        prompt_cache_key: sharedSessionId,
+        input: [
+          {
+            type: "additional_tools",
+            role: "developer",
+            tools: [{ type: "namespace", name: "functions", tools: [{ type: "custom", name: "exec", description: "Run JS" }] }],
+          },
+          { type: "message", id: "msg_ephemeral_2", status: "in_progress", role: "developer", content: [{ type: "input_text", text: "You are Codex." }] },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "Parent task step 1" }] },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "Parent task step 2" }] },
+        ],
+      },
+    });
+
+    const list = listCapturedSessions();
+    expect(list.length).toBe(2);
+    const parentSummary = list.find(s => !s.isSubagent);
+    const subSummary = list.find(s => s.isSubagent);
+    expect(parentSummary?.id).toBe("conv-codex-parent");
+    expect(parentSummary?.turnCount).toBe(2);
+    expect(parentSummary?.cacheBreakCount).toBe(0);
+    expect(subSummary?.parentSessionId).toBe("conv-codex-parent");
+    expect(subSummary?.subagentThreadId).toBe(subThreadId);
+    expect(subSummary?.turnCount).toBe(1);
+
+    const parentDetail = getCapturedSessionDetail("conv-codex-parent");
+    expect(parentDetail?.selectedTurn?.blocks[0]?.kind).toBe("tool-definitions");
+    expect(parentDetail?.selectedTurn?.blocks[0]?.label).toBe("Additional Tools (1)");
+    expect(parentDetail?.selectedTurn?.divergence.status).toBe("append-only");
+
+    // Exceed maxTurnsPerSession (10) and verify turnNumber stays strictly monotonic (#11, #12, #13 — never stuck!)
+    for (let i = 3; i <= 13; i++) {
+      captureSessionTurn({
+        requestId: `codex-p${i}`,
+        conversationId: "conv-codex-parent",
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        wireFormatHint: "openai-responses",
+        payloadSource: "outbound",
+        headers: { "session_id": sharedSessionId, "thread-id": sharedSessionId },
+        body: {
+          model: "gpt-6.2-sol",
+          input: Array.from({ length: i }, (_, k) => ({
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: `Step ${k + 1}` }],
+          })),
+        },
+      });
+    }
+    const cappedDetail = getCapturedSessionDetail("conv-codex-parent");
+    expect(cappedDetail?.turns.length).toBe(10);
+    expect(cappedDetail?.turns.map(t => t.turnNumber)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+  });
 });

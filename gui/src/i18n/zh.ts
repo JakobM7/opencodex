@@ -4768,6 +4768,7 @@ export const zh: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "线程增量 · +{added} 新增",
   "sessions.threadDeltaTooltip": "已重建完整上下文：从服务端线程继承 {inherited} 个块 + 本轮新发送 {added} 个块。",
   "sessions.deltaNewBadge": "本轮新增",
+  "sessions.subagentBadge": "子代理",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

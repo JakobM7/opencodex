@@ -338,14 +338,77 @@ export function placeTurnInTree(
   const prev = existingTurns[existingTurns.length - 1]!;
   const prevDiv = computePrefixDivergence(prev, candidate);
 
-  // Clean continuation or minor deviation -> stay on the same branch line.
-  // A system/tool prefix tweak while the conversation itself continues linearly still
-  // flags the red cache-break badge without splitting the timeline into a false branch.
+  // 1. Exact direct continuation of the immediately preceding turn -> stay straight on its branch.
+  if (prevDiv.status === "append-only" || prevDiv.status === "equal") {
+    return {
+      tree: {
+        parentTurnId: prev.id,
+        branchId: prev.tree.branchId,
+        branchDepth: prev.tree.branchDepth,
+        isBranchPoint: false,
+      },
+      divergence: prevDiv,
+    };
+  }
+
+  // 2. Scan earlier turns BEFORE assuming compaction or divergence, so interleaved branches
+  //    or genuine rewinds attach cleanly to their true matching ancestor instead of falsely
+  //    flagging a cache break / compaction against an unrelated immediately preceding turn.
+  let bestAncestor: CapturedTurn | null = null;
+  let bestAncestorDiv: PrefixDivergence | null = null;
+  let bestScore = -1;
+  for (let i = existingTurns.length - 2; i >= 0; i--) {
+    const turn = existingTurns[i]!;
+    const div = computePrefixDivergence(turn, candidate);
+    const exactBonus = div.status === "append-only" || div.status === "equal" ? 1_000_000 : 0;
+    const score = exactBonus + div.sharedPrefixBlocks * 100 + Math.round(div.overlapRatio * 100);
+    if (score > bestScore) {
+      bestScore = score;
+      bestAncestor = turn;
+      bestAncestorDiv = div;
+    }
+  }
+
+  const bestIsExact = bestAncestorDiv !== null
+    && (bestAncestorDiv.status === "append-only" || bestAncestorDiv.status === "equal");
+  const bestClearlyBeatsPrev = bestAncestor !== null && bestAncestorDiv !== null && (
+    bestIsExact
+    || (bestAncestorDiv.overlapRatio >= 0.75 && prevDiv.overlapRatio < 0.75)
+    || (bestAncestorDiv.sharedPrefixBlocks > prevDiv.sharedPrefixBlocks + 2 && bestAncestorDiv.overlapRatio >= 0.6)
+  );
+
+  if (bestClearlyBeatsPrev && bestAncestor && bestAncestorDiv) {
+    const existingChildren = existingTurns.filter(t => t.tree.parentTurnId === bestAncestor!.id).length;
+    if (existingChildren === 0) {
+      // Continuing an active branch tip (no sibling child yet) — stay on that same branch without creating a false fork!
+      return {
+        tree: {
+          parentTurnId: bestAncestor.id,
+          branchId: bestAncestor.tree.branchId,
+          branchDepth: bestAncestor.tree.branchDepth,
+          isBranchPoint: false,
+        },
+        divergence: bestAncestorDiv,
+      };
+    }
+    const branchIndex = existingChildren + 1;
+    return {
+      tree: {
+        parentTurnId: bestAncestor.id,
+        branchId: `branch-${bestAncestor.turnNumber}-${branchIndex}`,
+        branchDepth: Math.min(3, bestAncestor.tree.branchDepth + 1),
+        isBranchPoint: true,
+        branchReason: "fork",
+      },
+      divergence: bestAncestorDiv,
+    };
+  }
+
+  // 3. Minor in-place edit on the immediately preceding turn -> stay on the same branch line
+  //    while flagging the cache-break badge.
   const msgOverlap = messagePrefixOverlap(prev.blocks, candidate.blocks);
   const isMinorChange =
-    prevDiv.status === "append-only"
-    || prevDiv.status === "equal"
-    || prevDiv.overlapRatio >= 0.75
+    prevDiv.overlapRatio >= 0.75
     || msgOverlap >= 0.75
     || prev.blocks.length < 4
     || (prevDiv.sharedPrefixBlocks >= prev.blocks.length - 1);
@@ -362,8 +425,8 @@ export function placeTurnInTree(
     };
   }
 
-  // Compaction: context shrank significantly from a long session — stay on main trunk so
-  // the rest of the session continues cleanly down the center line.
+  // 4. Compaction: context shrank significantly from a long session — stay on main trunk so
+  //    the rest of the session continues cleanly down the center line.
   if (prevDiv.reason === "compacted" && candidate.blocks.length < prev.blocks.length * 0.65) {
     return {
       tree: {
@@ -377,36 +440,7 @@ export function placeTurnInTree(
     };
   }
 
-  // Look for an earlier ancestor turn that matches strictly better (rewind / fork!)
-  let bestAncestor: CapturedTurn | null = null;
-  let bestShared = prevDiv.sharedPrefixBlocks;
-  let bestOverlap = prevDiv.overlapRatio;
-  for (let i = existingTurns.length - 2; i >= 0; i--) {
-    const turn = existingTurns[i]!;
-    const div = computePrefixDivergence(turn, candidate);
-    if (div.sharedPrefixBlocks > bestShared || (div.sharedPrefixBlocks === bestShared && div.overlapRatio > bestOverlap + 0.1)) {
-      bestAncestor = turn;
-      bestShared = div.sharedPrefixBlocks;
-      bestOverlap = div.overlapRatio;
-    }
-  }
-
-  if (bestAncestor && bestOverlap >= 0.6) {
-    const ancestorDiv = computePrefixDivergence(bestAncestor, candidate);
-    const branchIndex = existingTurns.filter(t => t.tree.parentTurnId === bestAncestor!.id).length + 1;
-    return {
-      tree: {
-        parentTurnId: bestAncestor.id,
-        branchId: `branch-${bestAncestor.turnNumber}-${branchIndex}`,
-        branchDepth: Math.min(3, bestAncestor.tree.branchDepth + 1),
-        isBranchPoint: true,
-        branchReason: "fork",
-      },
-      divergence: ancestorDiv,
-    };
-  }
-
-  // Major context rewrite without an earlier matching ancestor
+  // 5. Major context rewrite without an earlier matching ancestor
   return {
     tree: {
       parentTurnId: prev.id,

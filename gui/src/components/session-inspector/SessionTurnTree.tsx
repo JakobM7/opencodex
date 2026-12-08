@@ -1,17 +1,22 @@
+import { useMemo } from "react";
 import { useI18n } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { cn } from "@/lib/utils";
 import type { CapturedTurnSummary } from "./api";
+import {
+  buildTreeConnectorPath,
+  computeSwimlaneLayout,
+  TREE_BASE_X,
+  TREE_LANE_COLORS,
+  TREE_LANE_SPACING,
+  TREE_ROW_HEIGHT,
+} from "./tree-layout";
 
 interface SessionTurnTreeProps {
   turns: CapturedTurnSummary[];
   selectedTurnId: string | null;
   onSelectTurn: (turnId: string) => void;
 }
-
-const ROW_HEIGHT = 68;
-const LANE_SPACING = 14;
-const BASE_X = 14;
 
 function formatClock(ts: number): string {
   try {
@@ -23,11 +28,12 @@ function formatClock(ts: number): string {
 
 export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: SessionTurnTreeProps) {
   const { t, locale } = useI18n();
-  const maxDepth = turns.reduce((max, item) => Math.max(max, item.tree.branchDepth), 0);
-  const railWidth = BASE_X + maxDepth * LANE_SPACING + 12;
-  const totalHeight = Math.max(ROW_HEIGHT, turns.length * ROW_HEIGHT);
-  const indexById = new Map<string, number>();
-  turns.forEach((turn, idx) => indexById.set(turn.id, idx));
+  const { laneByIndex, parentIdxByIndex, maxLane } = useMemo(
+    () => computeSwimlaneLayout(turns),
+    [turns],
+  );
+  const railWidth = TREE_BASE_X + maxLane * TREE_LANE_SPACING + 12;
+  const totalHeight = Math.max(TREE_ROW_HEIGHT, turns.length * TREE_ROW_HEIGHT);
 
   return (
     <aside className="si-col si-col-tree" aria-label={t("sessions.treeTitle")}>
@@ -46,63 +52,109 @@ export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: Session
             height={totalHeight}
             aria-hidden
           >
-            {turns.map((turn, idx) => {
-              const parentIdx = turn.tree.parentTurnId ? indexById.get(turn.tree.parentTurnId) : undefined;
-              const x = BASE_X + turn.tree.branchDepth * LANE_SPACING;
-              const y = idx * ROW_HEIGHT + ROW_HEIGHT / 2;
-              const parent = parentIdx !== undefined ? turns[parentIdx] : undefined;
-              const px = parent ? BASE_X + parent.tree.branchDepth * LANE_SPACING : x;
-              const py = parentIdx !== undefined ? parentIdx * ROW_HEIGHT + ROW_HEIGHT / 2 : y;
-              const isDiverged = turn.divergence.status === "diverged";
-              const strokeColor = isDiverged
-                ? "var(--color-danger, #dc2626)"
-                : turn.tree.branchDepth > 0
-                  ? "var(--color-warning, #d97706)"
-                  : "var(--color-line-strong, rgba(128,128,128,0.35))";
+            {/* Layer 1: Edges underneath nodes */}
+            <g>
+              {turns.map((turn, idx) => {
+                const parentIdx = parentIdxByIndex[idx];
+                if (parentIdx === undefined) return null;
+                const lane = laneByIndex[idx] ?? 0;
+                const parentLane = laneByIndex[parentIdx] ?? 0;
+                const x = TREE_BASE_X + lane * TREE_LANE_SPACING;
+                const y = idx * TREE_ROW_HEIGHT + TREE_ROW_HEIGHT / 2;
+                const px = TREE_BASE_X + parentLane * TREE_LANE_SPACING;
+                const py = parentIdx * TREE_ROW_HEIGHT + TREE_ROW_HEIGHT / 2;
+                const isDiverged = turn.divergence.status === "diverged"
+                  && turn.tree.branchReason !== "compacted";
+                const strokeColor = isDiverged
+                  ? "var(--ocx-danger, #dc2626)"
+                  : TREE_LANE_COLORS[lane % TREE_LANE_COLORS.length];
 
-              return (
-                <g key={turn.id}>
-                  {parentIdx !== undefined && (
-                    px === x ? (
-                      <line
-                        x1={px}
-                        y1={py}
-                        x2={x}
-                        y2={y}
-                        stroke={strokeColor}
-                        strokeWidth={2}
-                      />
-                    ) : (
-                      <path
-                        d={`M ${px} ${py} C ${px} ${py + 22}, ${x} ${y - 22}, ${x} ${y}`}
-                        fill="none"
-                        stroke={strokeColor}
-                        strokeWidth={2}
-                      />
-                    )
-                  )}
-                  <circle
-                    cx={x}
-                    cy={y}
-                    r={turn.id === selectedTurnId ? 5.5 : 4}
-                    className={cn(
-                      "si-tree-node-dot",
-                      turn.id === selectedTurnId && "si-tree-node-dot--selected",
-                      isDiverged && "si-tree-node-dot--diverged",
-                      turn.inFlight && "si-tree-node-dot--inflight",
-                    )}
+                return (
+                  <path
+                    key={`e-${turn.id}`}
+                    d={buildTreeConnectorPath(px, py, x, y)}
+                    fill="none"
+                    stroke={strokeColor}
+                    strokeWidth={lane === 0 && !isDiverged ? 1.75 : 2}
+                    strokeLinecap="round"
+                    strokeOpacity={isDiverged ? 0.9 : lane === 0 ? 0.55 : 0.82}
                   />
-                </g>
-              );
-            })}
+                );
+              })}
+            </g>
+
+            {/* Layer 2: Node dots on top with surface halo */}
+            <g>
+              {turns.map((turn, idx) => {
+                const lane = laneByIndex[idx] ?? 0;
+                const x = TREE_BASE_X + lane * TREE_LANE_SPACING;
+                const y = idx * TREE_ROW_HEIGHT + TREE_ROW_HEIGHT / 2;
+                const selected = turn.id === selectedTurnId;
+                const isDiverged = turn.divergence.status === "diverged"
+                  && turn.tree.branchReason !== "compacted";
+                const laneColor = TREE_LANE_COLORS[lane % TREE_LANE_COLORS.length];
+
+                return (
+                  <g key={`n-${turn.id}`}>
+                    <circle
+                      cx={x}
+                      cy={y}
+                      r={selected ? 7 : 5.5}
+                      className="si-tree-node-halo"
+                    />
+                    <circle
+                      cx={x}
+                      cy={y}
+                      r={selected ? 4.8 : 3.6}
+                      style={!selected && !isDiverged && !turn.inFlight && lane > 0 ? { stroke: laneColor } : undefined}
+                      className={cn(
+                        "si-tree-node-dot",
+                        selected && "si-tree-node-dot--selected",
+                        isDiverged && "si-tree-node-dot--diverged",
+                        turn.inFlight && "si-tree-node-dot--inflight",
+                      )}
+                    />
+                  </g>
+                );
+              })}
+            </g>
           </svg>
 
           <div className="si-tree-rows" style={{ paddingLeft: `${railWidth + 4}px` }}>
             {turns.map(turn => {
               const selected = turn.id === selectedTurnId;
               const diverged = turn.divergence.status === "diverged";
+              const isCompacted = turn.tree.branchReason === "compacted";
               const hitPct = turn.cacheHitRate !== undefined ? Math.round(turn.cacheHitRate * 100) : null;
               const ctxTokens = turn.inputTokens ?? turn.totalEstimatedTokens;
+
+              // Show at most one high-priority compact status badge in Row 1 so it never collides with the timestamp.
+              let statusBadge = null;
+              if (turn.inFlight) {
+                statusBadge = (
+                  <span className="si-pill si-pill--active si-pill--xs si-tree-badge">
+                    {t("sessions.statusStreaming")}
+                  </span>
+                );
+              } else if (isCompacted) {
+                statusBadge = (
+                  <span className="si-pill si-pill--subtle si-pill--xs si-tree-badge">
+                    {t("sessions.treeCompacted")}
+                  </span>
+                );
+              } else if (diverged) {
+                statusBadge = (
+                  <span className="si-pill si-pill--danger si-pill--xs si-tree-badge">
+                    {t("sessions.treeCacheBreak")}
+                  </span>
+                );
+              } else if (turn.tree.branchReason === "fork") {
+                statusBadge = (
+                  <span className="si-pill si-pill--warn si-pill--xs si-tree-badge">
+                    {t("sessions.treeFork")}
+                  </span>
+                );
+              }
 
               return (
                 <button
@@ -113,35 +165,24 @@ export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: Session
                   className={cn(
                     "si-tree-row",
                     selected && "si-tree-row--selected",
-                    diverged && "si-tree-row--diverged",
+                    diverged && !isCompacted && "si-tree-row--diverged",
                   )}
-                  style={{ height: `${ROW_HEIGHT}px` }}
+                  style={{ height: `${TREE_ROW_HEIGHT}px` }}
                 >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="font-mono text-[11.5px] font-semibold text-fg tabular-nums">
+                  <div className="si-tree-row-top">
+                    <div className="si-tree-row-left">
+                      <span className="shrink-0 font-mono text-[11.5px] font-semibold text-fg tabular-nums">
                         #{turn.turnNumber}
                       </span>
-                      {turn.inFlight && (
-                        <span className="si-pill si-pill--active si-pill--xs">{t("sessions.statusStreaming")}</span>
-                      )}
-                      {turn.tree.branchReason === "fork" && (
-                        <span className="si-pill si-pill--warn si-pill--xs">{t("sessions.treeFork")}</span>
-                      )}
-                      {turn.tree.branchReason === "compacted" && (
-                        <span className="si-pill si-pill--subtle si-pill--xs">{t("sessions.treeCompacted")}</span>
-                      )}
-                      {diverged && (
-                        <span className="si-pill si-pill--danger si-pill--xs">{t("sessions.treeCacheBreak")}</span>
-                      )}
+                      {statusBadge}
                     </div>
-                    <span className="shrink-0 font-mono text-[10.5px] text-fg-subtle tabular-nums">
+                    <span className="si-tree-row-time">
                       {formatClock(turn.timestamp)}
                     </span>
                   </div>
 
-                  <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-fg-muted tabular-nums">
-                    <span className="truncate font-mono">{turn.model}</span>
+                  <div className="mt-0.5 flex min-w-0 items-center justify-between gap-2 text-[11px] text-fg-muted tabular-nums">
+                    <span className="min-w-0 truncate font-mono">{turn.model}</span>
                     <span className="shrink-0">
                       {formatTokens(ctxTokens, locale)}
                       {hitPct !== null && (

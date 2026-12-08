@@ -89,6 +89,8 @@ interface PersistedSessionV2 {
 interface StoredSession {
   id: string;
   conversationId?: string;
+  parentSessionId?: string;
+  subagentThreadId?: string;
   title: string;
   client?: string;
   startedAt: number;
@@ -326,6 +328,155 @@ export function normalizeSessionInspectorSettings(
   };
 }
 
+function extractSubagentThreadId(requestMetadata: Record<string, unknown> | undefined): string | undefined {
+  if (!requestMetadata) return undefined;
+  const headers = requestMetadata._headers && typeof requestMetadata._headers === "object" && !Array.isArray(requestMetadata._headers)
+    ? requestMetadata._headers as Record<string, unknown>
+    : null;
+  const threadId = typeof headers?.["thread-id"] === "string" ? headers["thread-id"].trim() : "";
+  if (!threadId) return undefined;
+  const rootCandidates = [
+    typeof headers?.["session_id"] === "string" ? headers["session_id"].trim() : "",
+    typeof headers?.["session-id"] === "string" ? headers["session-id"].trim() : "",
+    typeof requestMetadata.prompt_cache_key === "string" ? requestMetadata.prompt_cache_key.trim() : "",
+  ].filter(Boolean);
+  if (rootCandidates.length === 0) return undefined;
+  if (rootCandidates.includes(threadId)) return undefined;
+  return threadId;
+}
+
+function makeSubagentSessionId(threadId: string): string {
+  return `sub-${createHash("sha256").update(threadId).digest("hex").slice(0, 24)}`;
+}
+
+function repairTurnNumbersAndTree(turns: CapturedTurn[]): boolean {
+  if (turns.length === 0) return false;
+  let numbersChanged = false;
+  for (let i = 1; i < turns.length; i++) {
+    if (turns[i]!.turnNumber <= turns[i - 1]!.turnNumber) {
+      numbersChanged = true;
+      break;
+    }
+  }
+  if (numbersChanged) {
+    const startNum = turns[0]!.turnNumber > 0 && turns[0]!.turnNumber < 10_000 ? turns[0]!.turnNumber : 1;
+    // If the very first turn was already stuck at the old cap (e.g. 281 repeated), renumber cleanly from 1.
+    const allStuck = turns.length > 1 && turns[0]!.turnNumber === turns[turns.length - 1]!.turnNumber;
+    const base = allStuck ? 1 : startNum;
+    for (let i = 0; i < turns.length; i++) {
+      turns[i]!.turnNumber = base + i;
+    }
+  }
+  let treeChanged = false;
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i]!;
+    const prior = turns.slice(0, i);
+    const { tree, divergence } = placeTurnInTree(prior, {
+      blocks: turn.blocks,
+      settingsSnapshot: turn.settingsSnapshot,
+      settingsFingerprint: turn.settingsFingerprint,
+    });
+    if (
+      turn.tree.parentTurnId !== tree.parentTurnId
+      || turn.tree.branchId !== tree.branchId
+      || turn.tree.branchDepth !== tree.branchDepth
+      || turn.tree.branchReason !== tree.branchReason
+      || turn.divergence.status !== divergence.status
+      || turn.divergence.reason !== divergence.reason
+    ) {
+      treeChanged = true;
+    }
+    turn.tree = tree;
+    turn.divergence = divergence;
+    const bpIndices = turn.blocks.filter(b => Boolean(b.cacheControl)).map(b => b.index);
+    turn.cacheCutoff = computeCacheCutoff({
+      blocks: turn.blocks,
+      totalEstimatedTokens: turn.totalEstimatedTokens,
+      usage: turn.usage,
+      automaticCacheControl: turn.cacheCutoff.automaticCacheControl,
+      breakpointBlockIndices: bpIndices,
+    });
+  }
+  return numbersChanged || treeChanged;
+}
+
+function splitMixedSubagentSessionsOnLoad(): void {
+  const dirtySessionIds = new Set<string>();
+  const emptySessionIds: string[] = [];
+
+  for (const session of [...sessions.values()]) {
+    // Only split sessions that aren't already dedicated subagent sessions
+    if (session.subagentThreadId) continue;
+    const subagentGroups = new Map<string, CapturedTurn[]>();
+    const parentTurns: CapturedTurn[] = [];
+    for (const turn of session.turns) {
+      const subTid = extractSubagentThreadId(turn.requestMetadata);
+      if (subTid) {
+        const list = subagentGroups.get(subTid) ?? [];
+        list.push(turn);
+        subagentGroups.set(subTid, list);
+      } else {
+        parentTurns.push(turn);
+      }
+    }
+    if (subagentGroups.size === 0) continue;
+
+    for (const [subTid, subTurns] of subagentGroups) {
+      const subId = makeSubagentSessionId(subTid);
+      let subSession = sessions.get(subId);
+      if (!subSession) {
+        const sorted = [...subTurns].sort((a, b) => a.timestamp - b.timestamp);
+        subSession = {
+          id: subId,
+          parentSessionId: session.id,
+          subagentThreadId: subTid,
+          title: deriveSessionTitle(sorted, subId),
+          ...(session.client ? { client: session.client } : {}),
+          startedAt: sorted[0]!.timestamp,
+          lastActivityAt: sorted[sorted.length - 1]!.timestamp,
+          turns: sorted,
+        };
+        sessions.set(subId, subSession);
+      } else {
+        const existingIds = new Set(subSession.turns.map(t => t.id));
+        for (const t of subTurns) {
+          if (!existingIds.has(t.id)) subSession.turns.push(t);
+        }
+        subSession.turns.sort((a, b) => a.timestamp - b.timestamp);
+        if (!subSession.parentSessionId) subSession.parentSessionId = session.id;
+      }
+      repairTurnNumbersAndTree(subSession.turns);
+      subSession.title = deriveSessionTitle(subSession.turns, subSession.id);
+      subSession.startedAt = subSession.turns[0]?.timestamp ?? subSession.startedAt;
+      subSession.lastActivityAt = subSession.turns[subSession.turns.length - 1]?.timestamp ?? subSession.lastActivityAt;
+      indexSessionUpstreamResponses(subSession);
+      dirtySessionIds.add(subId);
+    }
+
+    if (parentTurns.length === 0) {
+      emptySessionIds.push(session.id);
+    } else {
+      session.turns = parentTurns;
+      repairTurnNumbersAndTree(session.turns);
+      session.title = deriveSessionTitle(session.turns, session.id);
+      session.startedAt = session.turns[0]?.timestamp ?? session.startedAt;
+      session.lastActivityAt = session.turns[session.turns.length - 1]?.timestamp ?? session.lastActivityAt;
+      dirtySessionIds.add(session.id);
+    }
+  }
+
+  for (const emptyId of emptySessionIds) {
+    sessions.delete(emptyId);
+    removeSessionDiskFile(emptyId);
+  }
+  if (cachedSettings.persistToDisk) {
+    for (const id of dirtySessionIds) {
+      const s = sessions.get(id);
+      if (s) persistSession(s);
+    }
+  }
+}
+
 function loadFromDiskIfNeeded(): void {
   const currentDir = getConfigDir();
   if (loadedConfigDir === currentDir) return;
@@ -360,10 +511,11 @@ function loadFromDiskIfNeeded(): void {
           const jsonText = Buffer.from(Bun.gunzipSync(rawBytes)).toString("utf8");
           const session = deserializeSession(JSON.parse(jsonText));
           if (session) {
-            const repaired = repairSessionThreadContinuations(session.turns);
+            const repairedThreads = repairSessionThreadContinuations(session.turns);
+            const repairedNumbers = repairTurnNumbersAndTree(session.turns);
             sessions.set(session.id, session);
             indexSessionUpstreamResponses(session);
-            if (repaired && cachedSettings.persistToDisk) {
+            if ((repairedThreads || repairedNumbers) && cachedSettings.persistToDisk) {
               persistSession(session);
             }
           }
@@ -384,6 +536,7 @@ function loadFromDiskIfNeeded(): void {
           }
           trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION);
           repairSessionThreadContinuations(session.turns);
+          repairTurnNumbersAndTree(session.turns);
           sessions.set(session.id, session);
           indexSessionUpstreamResponses(session);
           if (cachedSettings.persistToDisk) {
@@ -396,6 +549,8 @@ function loadFromDiskIfNeeded(): void {
           /* ignore corrupt legacy session file */
         }
       }
+
+      splitMixedSubagentSessionsOnLoad();
     }
   } catch {
     /* ignore missing dir */
@@ -677,17 +832,23 @@ function summarizeSession(session: StoredSession, now = Date.now()): SessionSumm
     totalCacheWriteTokens,
     ...(cacheRateInputDenom > 0 ? { avgCacheHitRate: Math.min(1, totalCacheReadTokens / cacheRateInputDenom) } : {}),
     ...(session.conversationId ? { conversationId: session.conversationId } : {}),
+    ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+    ...(session.subagentThreadId ? { subagentThreadId: session.subagentThreadId, isSubagent: true } : {}),
   };
 }
 
 function resolveSessionId(input: {
   conversationId?: string;
+  subagentThreadId?: string;
   previousResponseId?: string;
   client?: string;
   provider?: string;
   blocks: CapturedTurn["blocks"];
   now: number;
 }): string {
+  if (input.subagentThreadId) {
+    return makeSubagentSessionId(input.subagentThreadId);
+  }
   if (input.conversationId && input.conversationId.trim()) {
     return input.conversationId.trim().slice(0, 64);
   }
@@ -895,8 +1056,11 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       }
     }
 
+    const subagentThreadId = extractSubagentThreadId(parsed.requestMetadata);
+    const baseConversationId = input.conversationId?.trim().slice(0, 64) || undefined;
     const sessionId = resolveSessionId({
-      conversationId: input.conversationId,
+      conversationId: baseConversationId,
+      subagentThreadId,
       previousResponseId: parsed.continuationHint?.previousResponseId,
       client: input.client,
       provider: input.provider,
@@ -908,7 +1072,9 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
     if (!session) {
       session = {
         id: sessionId,
-        ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+        ...(!subagentThreadId && baseConversationId ? { conversationId: baseConversationId } : {}),
+        ...(subagentThreadId && baseConversationId ? { parentSessionId: baseConversationId } : {}),
+        ...(subagentThreadId ? { subagentThreadId } : {}),
         title: `Session ${sessionId.slice(0, 8)}`,
         ...(input.client ? { client: input.client } : {}),
         startedAt: now,
@@ -925,7 +1091,8 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       settingsFingerprint: parsed.settingsFingerprint,
     });
 
-    const turnNumber = session.turns.length + 1;
+    const prevMaxTurnNumber = session.turns.reduce((m, t) => Math.max(m, t.turnNumber), 0);
+    const turnNumber = prevMaxTurnNumber + 1;
     const turn: CapturedTurn = {
       id: input.requestId,
       turnNumber,

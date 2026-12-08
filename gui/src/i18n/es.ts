@@ -4765,6 +4765,7 @@ export const es = {
   "sessions.threadDeltaBadge": "Delta de hilo · +{added} nuevos",
   "sessions.threadDeltaTooltip": "Contexto completo reconstruido: {inherited} bloques heredados del hilo del servidor + {added} enviados en este turno.",
   "sessions.deltaNewBadge": "Nuevo en turno",
+  "sessions.subagentBadge": "Subagente",
   "sessions.cacheBreakpointBadge": "Caché · {ttl}",
   "sessions.prefixChangedBadge": "Prefijo cambiado",
   "sessions.cachedShort": "en caché",

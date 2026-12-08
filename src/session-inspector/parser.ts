@@ -754,6 +754,36 @@ function parseResponsesBody(body: Rec, modelId: string | undefined, redact: bool
       const type = typeof item.type === "string" ? item.type : "message";
       const canon = canonicalJson(item);
 
+      if (type === "additional_tools" && Array.isArray(item.tools)) {
+        const flattened: unknown[] = [];
+        for (const entry of item.tools) {
+          if (isRec(entry) && entry.type === "namespace" && Array.isArray(entry.tools)) {
+            const ns = typeof entry.name === "string" ? entry.name : "";
+            for (const nested of entry.tools) {
+              if (isRec(nested)) {
+                const rawName = typeof nested.name === "string" ? nested.name : "tool";
+                flattened.push({
+                  ...nested,
+                  name: ns && ns !== "functions" ? `${ns}.${rawName}` : rawName,
+                });
+              }
+            }
+          } else {
+            flattened.push(entry);
+          }
+        }
+        const extraToolsBlock = buildToolsBlock(flattened, "openai-responses", modelId, redact);
+        if (extraToolsBlock) {
+          drafts.push({
+            ...extraToolsBlock,
+            section: "messages",
+            sectionIndex: msgIdx++,
+            label: `Additional Tools (${extraToolsBlock.toolCount ?? flattened.length})`,
+          });
+        }
+        continue;
+      }
+
       if (type === "reasoning") {
         const summaryParts = Array.isArray(item.summary)
           ? item.summary.filter(isRec).map(s => typeof s.text === "string" ? s.text : "").filter(Boolean)
@@ -852,6 +882,9 @@ function parseResponsesBody(body: Rec, modelId: string | undefined, redact: bool
             }).filter(Boolean).join("\n\n")
             : safeJsonPretty(content ?? "", redact);
         const { text, truncated } = sanitizeText(rawText, redact);
+        // Strip volatile per-turn wire IDs/status from contentHash so identical message content
+        // never triggers a false prefix break when only an item ID or status field changed.
+        const contentCanon = canonicalJson({ type: "message", role, content: item.content ?? "" });
         drafts.push({
           section: "messages",
           sectionIndex: msgIdx++,
@@ -861,7 +894,7 @@ function parseResponsesBody(body: Rec, modelId: string | undefined, redact: bool
           text,
           preview: makePreview(text, roleLabel),
           estimatedTokens: estimateTokens(rawText, modelId),
-          contentHash: sha12(canon),
+          contentHash: sha12(contentCanon),
           wireHash: sha12(canon),
           ...(truncated ? { truncated: true } : {}),
         });

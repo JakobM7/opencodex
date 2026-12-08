@@ -4739,6 +4739,7 @@ export const vi: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "Delta luồng · +{added} mới",
   "sessions.threadDeltaTooltip": "Đã tái tạo toàn bộ ngữ cảnh: kế thừa {inherited} khối từ luồng máy chủ + {added} khối mới gửi trong lượt này.",
   "sessions.deltaNewBadge": "Mới trong lượt",
+  "sessions.subagentBadge": "Tác nhân con",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

@@ -243,6 +243,10 @@ export interface SessionSummary {
   totalCacheWriteTokens: number;
   avgCacheHitRate?: number;
   conversationId?: string;
+  /** Present when this session was separated as a subagent thread (distinct `thread-id` sharing a parent `session_id`). */
+  parentSessionId?: string;
+  subagentThreadId?: string;
+  isSubagent?: boolean;
 }
 
 export interface SessionDetailResponse {

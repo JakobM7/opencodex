@@ -4770,6 +4770,7 @@ export const ru: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "Дельта треда · +{added} новых",
   "sessions.threadDeltaTooltip": "Полный контекст восстановлен: {inherited} блоков унаследовано из серверного треда + {added} отправлено в этом ходе.",
   "sessions.deltaNewBadge": "Новое в ходе",
+  "sessions.subagentBadge": "Субагент",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

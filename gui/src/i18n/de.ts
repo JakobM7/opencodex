@@ -4747,6 +4747,7 @@ export const de: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "Thread-Delta · +{added} neu",
   "sessions.threadDeltaTooltip": "Vollständiger Kontext rekonstruiert: {inherited} Blöcke aus dem Server-Thread übernommen + {added} in diesem Turn neu gesendet.",
   "sessions.deltaNewBadge": "Neu im Turn",
+  "sessions.subagentBadge": "Subagent",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix geändert",
   "sessions.cachedShort": "gecached",

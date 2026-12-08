@@ -4733,6 +4733,7 @@ export const zhTW: Record<TKey, string> = {
   "sessions.threadDeltaBadge": "執行緒增量 · +{added} 新增",
   "sessions.threadDeltaTooltip": "已重建完整上下文：從伺服器執行緒繼承 {inherited} 個區塊 + 本輪新傳送 {added} 個區塊。",
   "sessions.deltaNewBadge": "本輪新增",
+  "sessions.subagentBadge": "子代理",
   "sessions.cacheBreakpointBadge": "Cache · {ttl}",
   "sessions.prefixChangedBadge": "Prefix changed",
   "sessions.cachedShort": "cached",

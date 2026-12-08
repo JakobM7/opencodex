@@ -115,22 +115,22 @@
 /* 4-column Inspector Workspace: Sessions Rail (collapsible) | Tree | Prompt+Response | Outline */
 .si-workspace {
   display: grid;
-  grid-template-columns: 208px 226px minmax(0, 1fr) 264px;
+  grid-template-columns: 204px 248px minmax(0, 1fr) 260px;
   gap: 10px;
   height: calc(100dvh - 178px);
   min-height: 540px;
 }
 
 .si-workspace--rail-collapsed {
-  grid-template-columns: 40px 232px minmax(0, 1fr) 272px;
+  grid-template-columns: 40px 254px minmax(0, 1fr) 268px;
 }
 
 @media (max-width: 1360px) {
   .si-workspace {
-    grid-template-columns: 184px 200px minmax(0, 1fr) 232px;
+    grid-template-columns: 184px 220px minmax(0, 1fr) 232px;
   }
   .si-workspace--rail-collapsed {
-    grid-template-columns: 38px 206px minmax(0, 1fr) 236px;
+    grid-template-columns: 38px 226px minmax(0, 1fr) 236px;
   }
 }
 
@@ -199,6 +199,10 @@
   pointer-events: none;
 }
 
+.si-tree-node-halo {
+  fill: var(--ocx-surface);
+}
+
 .si-tree-node-dot {
   fill: var(--ocx-raised);
   stroke: var(--ocx-fg-subtle);
@@ -223,6 +227,7 @@
 .si-tree-rows {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .si-tree-row {
@@ -230,13 +235,48 @@
   flex-direction: column;
   justify-content: center;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   border: 0;
   border-radius: 8px;
-  padding: 6px 9px;
+  padding: 6px 8px;
   text-align: left;
   background: transparent;
   cursor: pointer;
   transition: background-color 120ms ease;
+}
+
+.si-tree-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.si-tree-row-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.si-tree-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.si-tree-row-time {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ocx-fg-subtle);
+  font-variant-numeric: tabular-nums;
 }
 
 .si-tree-row:hover {
