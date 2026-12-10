@@ -3,6 +3,9 @@
 Guidance for AI agents (and humans) working on or reviewing this repository.
 
 For JakobM7's fork, also follow the [local development instructions](AGENTS_JakobM7.md).
+By default, after verifying completed work in this fork, commit the changes for
+the task and push to `origin/dev`. Honor explicit requests for read-only work,
+local-only changes, or a different destination.
 
 ## What this project is
 
