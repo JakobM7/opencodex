@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCodex Proxy
+Comment=OpenCodex zwischen Stable und Dev umschalten
+Icon=utilities-terminal
+Exec=bash -c "exec bash \\"\\$(dirname -- \\"\\$1\\")/OpenCodex-Proxy.sh\\"" launcher %k
+Terminal=true
