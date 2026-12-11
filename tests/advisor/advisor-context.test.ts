@@ -249,6 +249,21 @@ describe("worker notice and external MCP detection", () => {
     expect(parsed.context.messages).toEqual(before);
   });
 
+  test("keeps the runtime system block when replaying redacted thinking", () => {
+    const parsed = parseRequest({ model: "deepseek-chat", input: [{ role: "user", content: "hi" }] });
+    expect(injectAdvisorWorkerNotice(parsed)).toBe(true);
+    parsed.context.messages.push({
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "", redacted: ["opaque-replay"] }],
+      timestamp: Date.now(),
+    });
+
+    removeAdvisorWorkerNotice(parsed);
+
+    expect(parsed.context.systemPrompt).toEqual([buildAdvisorWorkerNotice()]);
+    expect(parsed.context.proxySystemPrompt?.[0]?.advisorToolName).toBe("advisor");
+  });
+
   test("hasAdvisorWorkerNotice detects marker inside content part arrays", () => {
     const parsed = parseRequest({ model: "deepseek-chat", stream: false, input: [{ role: "user", content: "hi" }] });
     parsed.context.messages.unshift({
