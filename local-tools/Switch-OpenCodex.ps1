@@ -10,11 +10,10 @@ $repo = Split-Path -Parent $PSScriptRoot
 $bun = Join-Path $repo 'node_modules\bun\bin\bun.exe'
 $entry = Join-Path $repo 'src\cli\index.ts'
 $devProcessHelper = Join-Path $PSScriptRoot 'dev-switch-process.ts'
-$devLog = Join-Path $stableState 'dev-switch.stderr.log'
+$serviceHelper = Join-Path $PSScriptRoot 'windows-proxy-service.ts'
 $stablePackage = Join-Path $env:APPDATA 'npm\node_modules\@bitkyc08\opencodex'
 $stableBun = Join-Path $stablePackage 'node_modules\bun\bin\bun.exe'
 $stableEntry = Join-Path $stablePackage 'src\cli\index.ts'
-$stableStopModule = Join-Path $stablePackage 'src\service\cli-windows-stop.ts'
 $port = 10100
 $taskName = 'opencodex-proxy'
 $taskPath = '\'
@@ -59,24 +58,18 @@ function Get-PortState {
     return 'Starting'
 }
 
-function Wait-PortState([string]$Expected, [int]$ClaudePort = 0, [Diagnostics.Process]$Launched = $null) {
+function Wait-PortState([string]$Expected, [int]$ClaudePort = 0) {
     $deadline = [datetime]::UtcNow.AddSeconds(25)
     do {
-        if ($Launched -and $Launched.HasExited) {
-            throw "Dev wurde mit Exitcode $($Launched.ExitCode) beendet. Details in $devLog"
-        }
         $state = Get-PortState
         if ($state -eq 'Unknown') {
             $owner = Get-ListenerOwner $port
-            if ($owner -and (!$Launched -or $owner -ne $Launched.Id)) {
-                throw "Ein anderer Prozess belegt Port $port (PID $owner)."
-            }
+            if ($owner) { throw "Ein anderer Prozess belegt Port $port (PID $owner)." }
         }
         if ($state -eq $Expected) {
-            if (!$Launched -and !$ClaudePort) { return }
+            if (!$ClaudePort) { return }
             $owner = Get-ListenerOwner $port
-            if ($Launched -and $owner -ne $Launched.Id) { throw "Ein anderer Dev-Prozess belegt Port $port." }
-            if (!$ClaudePort -or ($owner -and (Get-ListenerOwner $ClaudePort) -eq $owner)) { return }
+            if ($owner -and (Get-ListenerOwner $ClaudePort) -eq $owner) { return }
         }
         Start-Sleep -Milliseconds 400
     } while ([datetime]::UtcNow -lt $deadline)
@@ -84,11 +77,12 @@ function Wait-PortState([string]$Expected, [int]$ClaudePort = 0, [Diagnostics.Pr
     throw "Port $port hat den erwarteten Zustand $Expected nicht rechtzeitig erreicht."
 }
 
-function Get-StableTask {
+function Get-ProxyTask {
     $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-    $launcher = Join-Path $stableState 'opencodex-service-launcher.vbs'
-    if ($task.Actions.Count -ne 1 -or $task.Actions[0].Arguments -notlike "*$launcher*") {
-        throw 'Der Task Scheduler verweist nicht auf den erwarteten Stable-Launcher.'
+    $launcher = Join-Path $stableState 'opencodex-service-launcher'
+    if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne "$env:SystemRoot\System32\wscript.exe" -or
+        $task.Actions[0].Arguments -notin @("/b /nologo `"$launcher.vbs`"", "/b /nologo `"$launcher.js`"")) {
+        throw 'Die Windows-Aufgabe verweist nicht auf den erwarteten OpenCodex-Launcher.'
     }
     return $task
 }
@@ -99,12 +93,39 @@ function Set-ActiveInstance([string]$Name) {
     Set-Content -LiteralPath $activeInstanceFile -Value $Name -NoNewline -Encoding ASCII
 }
 
-function Set-SharedEnvironment {
-    $state = Get-Content -LiteralPath (Join-Path $stableState 'service-state.json') -Raw | ConvertFrom-Json
-    if ($state.opencodexHome -ne $stableState -or $state.cliPath -ne $stableEntry -or
-        $state.bunPath -ne $stableBun -or $state.backend -ne 'scheduler' -or !$state.codexHome) {
-        throw 'Der installierte Dienst verweist auf eine andere OpenCodex- oder Codex-Installation.'
+function Read-ServiceState {
+    Get-Content -LiteralPath (Join-Path $stableState 'service-state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+
+function Get-ServiceInstance($State) {
+    if ($state.opencodexHome -ne $stableState -or $state.backend -ne 'scheduler' -or !$state.codexHome) {
+        throw 'Der installierte Dienst verwendet eine andere Konfiguration.'
     }
+    if ($state.cliPath -eq $entry -and $state.bunPath -eq $bun) { return 'Dev' }
+    if ($state.cliPath -eq $stableEntry -and $state.bunPath -eq $stableBun) { return 'Stable' }
+    throw 'Der installierte Dienst verweist auf eine andere OpenCodex-Installation.'
+}
+
+function Get-StartupInstance {
+    # The task runs this generated wrapper even when active-instance says otherwise.
+    $script = Join-Path $stableState 'opencodex-service.cmd'
+    if (!(Test-Path -LiteralPath $script)) { return 'Unbekannt' }
+    $paths = @{}
+    $pinned = $false
+    foreach ($line in Get-Content -LiteralPath $script -Encoding UTF8) {
+        if ($line -eq 'set "OCX_DELEGATED_ONCE=1"') { $pinned = $true }
+        if ($line -match '^set "OCX_(BUN|CLI)=(.+)"$') {
+            $paths[$Matches[1]] = [Environment]::ExpandEnvironmentVariables($Matches[2])
+        }
+    }
+    $target = if ($paths.CLI -eq $entry -and $paths.BUN -eq $bun) { 'Dev' }
+        elseif ($paths.CLI -eq $stableEntry -and $paths.BUN -eq $stableBun) { 'Stable' }
+        else { return 'Unbekannt' }
+    if (!$pinned) { return "$target (automatische Versionswahl)" }
+    return $target
+}
+
+function Set-SharedEnvironment($State) {
     $env:OPENCODEX_HOME = $state.opencodexHome
     $env:CODEX_HOME = $state.codexHome
     $env:CODEX_SQLITE_HOME = $state.codexSqliteHome
@@ -126,41 +147,26 @@ function Confirm-SharedConfig([string]$Runtime, [string]$Cli) {
     return ($port + 100)
 }
 
-function Start-Stable([int]$ClaudePort) {
-    $current = Get-PortState
-    $task = Get-StableTask
-    if ($current -eq 'Free' -and $task.State -eq 'Ready') { $task | Start-ScheduledTask }
-    elseif ($task.State -ne 'Running' -or $current -notin @('Free', 'Starting', 'Stable')) {
-        throw "Port $port oder der Stable-Dienst ist nicht zum Start bereit."
-    }
-    Wait-PortState 'Stable' $ClaudePort
-}
-
-function Stop-SharedProxy {
-    # Use the installed release's checked stop for either process using the service home.
-    # Both versions serve the same endpoint, so keep the clients pointed at it.
-    Push-Location -LiteralPath $stablePackage
+function Restart-ProxyService([string]$Target, [int]$ClaudePort) {
+    # service restart verifies the old proxy, rewrites the scheduler assets and
+    # records the CLI that should also run on logon, unlock and child restart.
+    if ($Target -eq 'Dev') { $root = $repo; $runtime = $bun }
+    else { $root = $stablePackage; $runtime = $stableBun }
+    Push-Location -LiteralPath $root
     try {
-        @'
-import { windowsServiceStopBeforeRestore, completeWindowsServiceStopReceipt } from "./src/service/cli-windows-stop.ts";
-try {
-    const result = await windowsServiceStopBeforeRestore();
-    if (result.ok) completeWindowsServiceStopReceipt(result.nonce);
-    else process.exitCode = 1;
-} catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-}
-'@ | & $stableBun run -
-        if ($LASTEXITCODE) { throw 'Der laufende Proxy konnte nicht sicher angehalten werden.' }
+        & $runtime $serviceHelper restart
+        if ($LASTEXITCODE) { throw "Der Dienst konnte nicht mit $Target gestartet werden." }
     } finally {
         Pop-Location
     }
-    Wait-PortState 'Free'
+    Wait-PortState $Target $ClaudePort
+    if ((Get-ProxyTask).State -ne 'Running' -or (Get-ServiceInstance (Read-ServiceState)) -ne $Target -or (Get-StartupInstance) -ne $Target) {
+        throw "Der Windows-Autostart fuer $Target konnte nicht bestaetigt werden."
+    }
 }
 
-function Invoke-DevProcessHelper([string]$Mode, [int]$ProcessId, [long]$StartTime = 0) {
-    & $bun run $devProcessHelper $Mode $ProcessId $StartTime
+function Invoke-DevProcessHelper([string]$Mode, [int]$ProcessId) {
+    & $bun run $devProcessHelper $Mode $ProcessId
     if ($LASTEXITCODE) { throw "Dev-Prozessaktion fuer PID $ProcessId fehlgeschlagen." }
 }
 
@@ -177,33 +183,42 @@ try {
             default { "belegt durch einen unbekannten Prozess (PID $(Get-ListenerOwner $port))" }
         }
         Write-Host "Port ${port}: $description"
+        $task = Get-ProxyTask
+        Write-Host "Windows-Autostart: $(Get-StartupInstance) ($($task.State))"
         return
     }
     $mutex = New-Object Threading.Mutex($false, 'Local\JakobM7.OpenCodexSwitch10100')
     try { $locked = $mutex.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $locked = $true }
     if (!$locked) { throw 'Ein Proxy-Wechsel laeuft bereits.' }
-    $task = Get-StableTask
+    $task = Get-ProxyTask
+    if ($task.State -notin @('Ready', 'Running')) { throw 'Der OpenCodex-Dienst ist deaktiviert oder nicht startbereit.' }
+    $serviceState = Read-ServiceState
+    $installed = Get-ServiceInstance $serviceState
     $current = Get-PortState
-    if ($task.State -eq 'Running' -and $current -in @('Free', 'Starting')) {
-        Wait-PortState 'Stable'
+    # A broken checkout can leave the task retrying with no listener. Allow
+    # switching away from it via the checked service restart in that case.
+    if ($task.State -eq 'Running' -and ($current -eq 'Starting' -or ($current -eq 'Free' -and $Action -eq $installed))) {
+        Wait-PortState $installed
         $current = Get-PortState
     }
-    if ($current -eq $Action) {
-        Set-ActiveInstance ($Action.ToLowerInvariant())
-        Write-Host "$Action laeuft bereits auf Port $port."
+    if ($current -eq $Action -and $task.State -eq 'Running' -and $installed -eq $Action -and (Get-StartupInstance) -eq $Action) {
+        if ($PSCmdlet.ShouldProcess($activeInstanceFile, "Auswahl $Action speichern")) {
+            Set-ActiveInstance ($Action.ToLowerInvariant())
+        }
+        Write-Host "$Action laeuft bereits auf Port $port und ist im Windows-Autostart eingerichtet."
         return
     }
     if ($current -eq 'Starting') { throw "OpenCodex auf Port $port antwortet noch nicht. Warte kurz und waehle erneut." }
     if ($current -eq 'Unknown') { throw "Port $port ist durch einen unbekannten Prozess belegt (PID $(Get-ListenerOwner $port))." }
-    if ($task.State -notin @('Ready', 'Running')) { throw 'Der installierte Stable-Dienst ist deaktiviert oder nicht startbereit.' }
     if ($current -eq 'LegacyDev' -and $task.State -ne 'Ready') {
-        throw 'Der Stable-Dienst ist aktiv. Die Migration kann erst bei inaktivem Dienst beginnen.'
+        throw 'Der OpenCodex-Dienst ist aktiv. Die Migration kann erst bei inaktivem Dienst beginnen.'
     }
     if ($current -eq 'Stable' -and $task.State -ne 'Running') {
         throw 'Der installierte Stable-Dienst ist nicht fuer den Wechsel verfuegbar.'
     }
-    foreach ($file in $stableBun, $stableEntry, $stableStopModule) {
+    if (!(Test-Path -LiteralPath $serviceHelper)) { throw 'Der Helfer fuer den Windows-Dienst fehlt.' }
+    foreach ($file in $stableBun, $stableEntry) {
         if (!(Test-Path -LiteralPath $file)) { throw 'Die installierte Stable-Version ist nicht vollstaendig.' }
     }
     if ($Action -eq 'Dev' -or $current -eq 'LegacyDev') {
@@ -211,7 +226,7 @@ try {
             if (!(Test-Path -LiteralPath $file)) { throw 'Bun oder der Dev-Checkout fehlt.' }
         }
     }
-    Set-SharedEnvironment
+    Set-SharedEnvironment $serviceState
     $stableClaudePort = Confirm-SharedConfig $stableBun $stableEntry
     $interceptPort = if ($Action -eq 'Dev') { Confirm-SharedConfig $bun $entry } else { $stableClaudePort }
     if ($interceptPort -and (Get-ListenerOwner $interceptPort) -notin @(0, (Get-ListenerOwner $port))) {
@@ -224,50 +239,30 @@ try {
     }
     if (!$PSCmdlet.ShouldProcess("OpenCodex auf Port $port", "Auf $Action wechseln")) { return }
 
-    $devProcess = $null
-    $devStartTime = 0
     try {
         if ($legacyOwner) {
             Write-Host 'Stelle die bisherige Dev-Instanz auf die gemeinsame Konfiguration um.'
-            if ((Get-StableTask).State -ne 'Ready' -or (Get-PortState) -ne 'LegacyDev' -or (Get-ListenerOwner $port) -ne $legacyOwner) {
+            if ((Get-ProxyTask).State -ne 'Ready' -or (Get-PortState) -ne 'LegacyDev' -or (Get-ListenerOwner $port) -ne $legacyOwner) {
                 throw 'Die Ausgangslage hat sich geaendert. Waehle den Wechsel erneut.'
             }
             Invoke-DevProcessHelper 'stop-legacy' $legacyOwner
-        } elseif ($current -ne 'Free') { Stop-SharedProxy }
-        Wait-PortState 'Free'
-        if ($Action -eq 'Stable') {
-            Start-Stable $stableClaudePort
-            Set-ActiveInstance 'stable'
-            Write-Host "Stable laeuft auf Port $port."
-            return
+            Wait-PortState 'Free'
         }
-        $devProcess = Start-Process -FilePath $bun -WorkingDirectory $repo -ArgumentList @('run', ('"' + $entry + '"'), 'start', '--port', $port) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $stableState 'dev-switch.stdout.log') -RedirectStandardError $devLog
-        try { $devStartTime = $devProcess.StartTime.ToUniversalTime().Ticks }
-        catch { if (!$devProcess.HasExited) { throw } }
-        Wait-PortState 'Dev' $interceptPort $devProcess
-        Set-ActiveInstance 'dev'
-        Write-Host "Dev laeuft auf Port $port."
+        Restart-ProxyService $Action $interceptPort
+        Set-ActiveInstance ($Action.ToLowerInvariant())
+        Write-Host "$Action laeuft auf Port $port und bleibt im Windows-Autostart eingerichtet."
     } catch {
-        if ($Action -eq 'Stable') { throw }
         $failure = $_.Exception.Message
+        $live = Get-PortState
+        if ($live -notin @('Free', 'Dev', 'Stable') -or $installed -eq $Action) { throw }
+        if ($live -eq $installed -and (Get-ServiceInstance (Read-ServiceState)) -eq $installed -and (Get-ProxyTask).State -eq 'Running') { throw }
         try {
-            if ($devProcess -and !$devProcess.HasExited) {
-                if (!$devStartTime) { throw 'Der Zeitpunkt des Dev-Starts konnte nicht verifiziert werden.' }
-                Invoke-DevProcessHelper 'stop-attempt' $devProcess.Id $devStartTime
-                if (!$devProcess.WaitForExit(5000)) { throw 'Der gestartete Dev-Prozess ist noch aktiv.' }
-            }
-            if ($legacyOwner -and (Get-ListenerOwner $port) -eq $legacyOwner -and (Get-PortState) -eq 'LegacyDev') {
-                throw 'Die bisherige Dev-Instanz laeuft weiterhin.'
-            }
-            if ((Get-PortState) -eq 'Free') {
-                $stableClaudePort = Confirm-SharedConfig $stableBun $stableEntry
-            }
-            Start-Stable $stableClaudePort
-            Set-ActiveInstance 'stable'
+            $previousPort = if ($installed -eq 'Dev') { Confirm-SharedConfig $bun $entry } else { $stableClaudePort }
+            Restart-ProxyService $installed $previousPort
         } catch {
-            throw "$failure Stable konnte nicht wiederhergestellt werden. $($_.Exception.Message)"
+            throw "$failure $installed konnte nicht wiederhergestellt werden. $($_.Exception.Message)"
         }
-        throw "$failure Stable laeuft auf Port $port."
+        throw "$failure $installed wurde wiederhergestellt."
     }
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
