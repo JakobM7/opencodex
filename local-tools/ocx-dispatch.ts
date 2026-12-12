@@ -111,6 +111,22 @@ function readSavedActiveInstance(): TargetInstance | null {
   return null;
 }
 
+// Plain service restart/repair regenerates the wrapper and drops the menu's
+// explicit choice. Preserve it only for the shared, already pinned task.
+function pinnedServiceVerb(args: string[]): "restart" | "repair" | null {
+  if (process.platform !== "win32" || args[0] !== "service" || args.length > 2) return null;
+  const verb = args[1] ?? "repair";
+  if (verb !== "restart" && verb !== "repair") return null;
+  const home = process.env.OPENCODEX_HOME?.trim() || defaultHome;
+  if (!defaultHome || normalizeWinPath(resolve(home)) !== normalizeWinPath(defaultHome)) return null;
+  try {
+    const script = readFileSync(join(home, "opencodex-service.cmd"), "utf8");
+    return /^set "OCX_DELEGATED_ONCE=1"$/m.test(script) ? verb : null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveTarget(): Promise<TargetInstance> {
   const forced = process.env.OCX_INSTANCE?.trim().toLowerCase();
   if (forced === "dev" || forced === "stable") return forced;
@@ -146,6 +162,14 @@ function runCommand(command: string, args: string[]): Promise<number> {
 
 async function main(): Promise<void> {
   const cliArgs = Bun.argv.slice(2);
+  const serviceVerb = pinnedServiceVerb(cliArgs);
+  const saved = serviceVerb && readSavedActiveInstance();
+  if (saved) {
+    const forced = process.env.OCX_INSTANCE?.trim().toLowerCase();
+    const selected = forced === "dev" || forced === "stable" ? forced : saved;
+    const runtime = selected === "dev" ? devBun : stableBun;
+    process.exit(await runCommand(runtime, [join(import.meta.dir, "windows-proxy-service.ts"), serviceVerb]));
+  }
   const target = await resolveTarget();
 
   if (target === "dev" && existsSync(devBun) && existsSync(devEntry)) {

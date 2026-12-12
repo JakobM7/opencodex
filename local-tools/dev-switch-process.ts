@@ -7,7 +7,7 @@ const port = 10100;
 const entry = resolve(import.meta.dir, "../src/cli/index.ts").toLowerCase();
 
 async function main(): Promise<void> {
-  const [mode, rawPid, rawStartTime] = Bun.argv.slice(2);
+  const [mode, rawPid] = Bun.argv.slice(2);
   const pid = Number(rawPid);
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Ungueltige Dev-Prozess-ID.");
   const native = windowsProcessNative();
@@ -30,12 +30,6 @@ async function main(): Promise<void> {
     );
     if (proof !== "proven") throw new Error("Die bisherige Dev-Instanz konnte ihr Datenverzeichnis nicht nachweisen.");
     if (mode === "verify-legacy") return;
-  } else if (mode === "stop-attempt") {
-    // The Windows primitive compares creation timestamps at CIM precision.
-    const startTime = BigInt(rawStartTime ?? "0");
-    if (identity.ticks !== (startTime / 10n) * 10n) {
-      throw new Error("Der gestartete Dev-Prozess hat seine Identitaet gewechselt.");
-    }
   } else {
     throw new Error("Unbekannte Dev-Prozessaktion.");
   }

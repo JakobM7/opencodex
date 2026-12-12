@@ -2,6 +2,7 @@
 setlocal
 echo OpenCodex auf Port 10100. Der Wechsel unterbricht laufende Anfragen.
 echo Stable und Dev nutzen dieselbe Konfiguration.
+echo Windows startet die gewaehlte Version bis zum naechsten Wechsel.
 echo.
 echo 1. Dev aktivieren
 echo 2. Stable wiederherstellen
