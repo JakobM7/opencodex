@@ -3,6 +3,7 @@ import { formatTokens } from "../../format-tokens";
 import { IconSearch, IconTrash, IconX } from "../../icons";
 import { cn } from "@/lib/utils";
 import { panel, panelBody, quietIconButton } from "../v2-logs/classes";
+import { sessionRows } from "./tree-layout";
 import { relativeAgeParts, type SessionSummary } from "./api";
 
 interface SessionListProps {
@@ -119,11 +120,12 @@ export function SessionList({
           </div>
         ) : (
           <div className="divide-y divide-line">
-            {sessions.map(session => {
+            {sessionRows(sessions).map(({ session, depth }) => {
               const hitPct = session.avgCacheHitRate !== undefined ? Math.round(session.avgCacheHitRate * 100) : null;
               return (
                 <div
                   key={session.id}
+                  style={{ paddingInlineStart: (1 + Math.min(depth, 4)) + "rem" }}
                   className="si-session-row group flex items-center gap-3 px-4 py-3 transition-colors hover:bg-surface/70"
                 >
                   <button
@@ -176,7 +178,7 @@ export function SessionList({
                     <div className="flex shrink-0 items-center gap-4 text-right tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <span className="text-[12.5px] font-medium text-fg">
-                          {t("sessions.turnCount", { count: session.turnCount })}
+                          {t(session.turnCount === 1 ? "sessions.oneTurn" : "sessions.turnCount", { count: session.turnCount })}
                           {session.branchCount > 1 && (
                             <span className="ml-1.5 text-[11.5px] text-fg-subtle">
                               · {t("sessions.branchCount", { count: session.branchCount })}
@@ -199,7 +201,7 @@ export function SessionList({
 
                       {session.cacheBreakCount > 0 && (
                         <span className="si-pill si-pill--danger">
-                          {t("sessions.cacheBreakCount", { count: session.cacheBreakCount })}
+                          {t(session.cacheBreakCount === 1 ? "sessions.oneCacheBreak" : "sessions.cacheBreakCount", { count: session.cacheBreakCount })}
                         </span>
                       )}
 

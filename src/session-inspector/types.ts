@@ -148,7 +148,11 @@ export interface CapturedTurnUsage {
 }
 
 export interface TurnContinuationMetadata {
-  mode: "anthropic-thread" | "openai-previous-response" | "inferred-delta";
+  mode: "anthropic-thread" | "openai-previous-response" | "inferred-delta" | "openai-conversation";
+  /** Exact captured predecessor. Absent for an unresolved continuation. */
+  parentTurnId?: string;
+  /** Some server-side history was unavailable to the inspector. */
+  incomplete?: boolean;
   previousResponseId?: string;
   /** Number of blocks reconstructed from the parent turn's server-side thread context. */
   inheritedBlockCount: number;
@@ -168,6 +172,8 @@ export interface CapturedTurn {
   provider: string;
   model: string;
   wireModel?: string;
+  /** Retain the actual upstream provider when the log reports a combo or alias. */
+  wireProvider?: string;
   client?: string;
   inboundProtocol?: string;
   wireFormat: WireFormat;
@@ -175,6 +181,8 @@ export interface CapturedTurn {
   endpointPath?: string;
   /** Upstream provider response/message ID (`msg_...` or `resp_...`) for server-side thread linking. */
   upstreamResponseId?: string;
+  /** A bridge already sent the whole replay. This only anchors its tree edge. */
+  replayParentTurnId?: string;
   /** Present when this turn was a delta continuation reconstructed from an earlier server-side thread turn. */
   continuation?: TurnContinuationMetadata;
   usage?: CapturedTurnUsage;
@@ -228,7 +236,7 @@ export interface SessionSummary {
   title: string;
   client?: string;
   providers: string[];
-  models: string[] ;
+  models: string[];
   wireFormats: WireFormat[];
   startedAt: number;
   lastActivityAt: number;
@@ -243,7 +251,7 @@ export interface SessionSummary {
   totalCacheWriteTokens: number;
   avgCacheHitRate?: number;
   conversationId?: string;
-  /** Present when this session was separated as a subagent thread (distinct `thread-id` sharing a parent `session_id`). */
+  /** Immediate parent in the inspector. The parent may have expired or never been captured. */
   parentSessionId?: string;
   subagentThreadId?: string;
   isSubagent?: boolean;

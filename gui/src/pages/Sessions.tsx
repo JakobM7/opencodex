@@ -10,7 +10,6 @@ import {
   deleteSessionById,
   fetchSessionDetail,
   fetchSessionList,
-  fetchSessionTurn,
   updateSessionSettings,
   type CapturedTurn,
   type SessionDetailResponse,
@@ -30,6 +29,7 @@ import {
   applyScrollAction,
   captureScrollAnchor,
   decideTurnSwitchScroll,
+  clearSessionViewStates,
   deleteSessionViewState,
   loadSessionsRailCollapsed,
   loadSessionViewState,
@@ -37,10 +37,25 @@ import {
   saveSessionViewState,
   type TurnSwitchScrollAction,
 } from "../components/session-inspector/scroll-memory";
-import { normalizeHashPath, splitHashQuery } from "../hash-routing";
+import { normalizeHashPath, replaceHash, splitHashQuery } from "../hash-routing";
 import "./sessions.css";
 
 const POLL_INTERVAL_MS = 2500;
+
+/** Schedule the next poll only after its predecessor finishes. Manual refresh replaces both polls. */
+function pollSessions(run: (signal: AbortSignal) => Promise<void>, live: boolean): () => void {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  async function poll() {
+    await run(controller.signal);
+    if (live && !controller.signal.aborted) timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+  }
+  void poll();
+  return () => {
+    controller.abort();
+    window.clearTimeout(timer);
+  };
+}
 
 function readSessionIdFromHash(): string | null {
   if (typeof window === "undefined") return null;
@@ -53,9 +68,7 @@ function readSessionIdFromHash(): string | null {
 function replaceSessionHash(sessionId: string | null): void {
   if (typeof window === "undefined") return;
   const next = sessionId ? `#sessions?session=${encodeURIComponent(sessionId)}` : "#sessions";
-  if (window.location.hash !== next) {
-    window.history.replaceState(null, "", next);
-  }
+  replaceHash(next);
 }
 
 function defaultCollapsedForTurn(turn: CapturedTurn): Set<string> {
@@ -93,7 +106,9 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
   const [selectedTurn, setSelectedTurn] = useState<CapturedTurn | null>(null);
   const [selectedTurnId, setSelectedTurnId] = useState<string | null>(initialSaved?.selectedTurnId ?? null);
   const [followLatestTurn, setFollowLatestTurn] = useState<boolean>(initialSaved ? initialSaved.followLatestTurn : true);
-  const [turnLoading, setTurnLoading] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [listError, setListError] = useState<string | null>(null);
+  const pinnedTurnId = followLatestTurn ? null : selectedTurnId;
 
   const [collapsedBlocks, setCollapsedBlocks] = useState<Set<string>>(
     () => (initialSaved ? new Set(initialSaved.collapsedBlocks) : new Set()),
@@ -105,7 +120,6 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
   // Refs for synchronous view-state persistence & scroll restoration without triggering render loops
   const sessionIdRef = useRef<string | null>(selectedSessionId);
   const turnRef = useRef<CapturedTurn | null>(selectedTurn);
-  const turnIdRef = useRef<string | null>(selectedTurnId);
   const followLatestRef = useRef<boolean>(followLatestTurn);
   const collapsedRef = useRef<Set<string>>(collapsedBlocks);
   const restoredCollapsedFromMemoryRef = useRef<boolean>(Boolean(initialSaved));
@@ -126,7 +140,6 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
 
   useEffect(() => { sessionIdRef.current = selectedSessionId; }, [selectedSessionId]);
   useEffect(() => { turnRef.current = selectedTurn; }, [selectedTurn]);
-  useEffect(() => { turnIdRef.current = selectedTurnId; }, [selectedTurnId]);
   useEffect(() => { followLatestRef.current = followLatestTurn; }, [followLatestTurn]);
   useEffect(() => { collapsedRef.current = collapsedBlocks; }, [collapsedBlocks]);
 
@@ -144,7 +157,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     if (!sid || !turnRef.current) return;
     const snap = captureScrollAnchor(promptScrollRef.current);
     saveSessionViewState(sid, {
-      selectedTurnId: turnIdRef.current ?? turnRef.current.id,
+      selectedTurnId: turnRef.current.id,
       followLatestTurn: followLatestRef.current,
       scrollTop: snap.scrollTop,
       anchorId: snap.anchorId,
@@ -191,8 +204,8 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     if (syncHash) replaceSessionHash(sessionId);
   }, [persistCurrentSessionView]);
 
-  const closeSession = useCallback(() => {
-    persistCurrentSessionView();
+  const closeSession = useCallback((save = true) => {
+    if (save) persistCurrentSessionView();
     pendingScrollRef.current = null;
     restoredCollapsedFromMemoryRef.current = false;
     setSelectedSessionId(null);
@@ -208,35 +221,40 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     replaceSessionHash(null);
   }, [persistCurrentSessionView]);
 
-  const applyDetailPayload = useCallback((data: SessionDetailResponse, pinnedTurnId: string | null, followLatest: boolean) => {
+  const applyDetailPayload = useCallback((data: SessionDetailResponse, pinned: string | null) => {
     setDetail(data);
     if (data.selectedTurn) {
       const incoming = data.selectedTurn;
-      if (followLatest || !pinnedTurnId || incoming.id === pinnedTurnId) {
-        const prevTurn = turnRef.current;
-        if (!prevTurn) {
-          if (!restoredCollapsedFromMemoryRef.current) {
-            setCollapsedBlocks(defaultCollapsedForTurn(incoming));
-          }
-          restoredCollapsedFromMemoryRef.current = false;
-        } else if (prevTurn.id !== incoming.id) {
-          // Live poll advanced to a newer turn: preserve scroll position or jump to earlier context change
-          const snap = captureScrollAnchor(promptScrollRef.current);
-          const action = decideTurnSwitchScroll(prevTurn, incoming, snap);
-          pendingScrollRef.current = { turnId: incoming.id, action };
-          if (action.kind === "jump-to-change") {
-            setCollapsedBlocks(prev => {
-              if (!prev.has(action.blockId)) return prev;
-              const next = new Set(prev);
-              next.delete(action.blockId);
-              return next;
-            });
-            flashBlock(action.blockId);
-          }
-        }
-        setSelectedTurn(incoming);
-        setSelectedTurnId(incoming.id);
+      // The server returns the latest turn if retention evicted a pinned turn.
+      if (pinned && incoming.id !== pinned) {
+        setFollowLatestTurn(true);
+        pendingScrollRef.current = null;
       }
+      const prevTurn = turnRef.current;
+      if (!prevTurn) {
+        if (!restoredCollapsedFromMemoryRef.current) {
+          setCollapsedBlocks(defaultCollapsedForTurn(incoming));
+        }
+        restoredCollapsedFromMemoryRef.current = false;
+      } else if (prevTurn.id !== incoming.id) {
+        const snap = captureScrollAnchor(promptScrollRef.current);
+        const action = decideTurnSwitchScroll(prevTurn, incoming, snap);
+        pendingScrollRef.current = { turnId: incoming.id, action };
+        if (action.kind === "jump-to-change") {
+          setCollapsedBlocks(prev => {
+            if (!prev.has(action.blockId)) return prev;
+            const next = new Set(prev);
+            next.delete(action.blockId);
+            return next;
+          });
+          flashBlock(action.blockId);
+        }
+      }
+      setSelectedTurn(incoming);
+      setSelectedTurnId(incoming.id);
+    } else {
+      setSelectedTurn(null);
+      setSelectedTurnId(null);
     }
     setError(null);
     setNotFoundSessionId(null);
@@ -262,94 +280,55 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
   useEffect(() => {
     const onHashChange = () => {
       const target = readSessionIdFromHash();
-      if (target && target !== sessionIdRef.current) {
-        openSession(target, false);
-      }
+      if (target && target !== sessionIdRef.current) openSession(target, false);
+      if (!target && normalizeHashPath(window.location.hash) === "sessions") closeSession();
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
-  }, [openSession]);
+  }, [openSession, closeSession]);
 
-  const refreshListNow = useCallback(async () => {
-    try {
-      const data = await fetchSessionList(apiBase, { query, activeOnly });
-      setSettingsState(data.settings);
-      setSessions(data.sessions);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [apiBase, query, activeOnly]);
-
-  const refreshDetailNow = useCallback(async () => {
-    if (!selectedSessionId) return;
-    try {
-      const data = await fetchSessionDetail(apiBase, selectedSessionId, {
-        turnId: !followLatestTurn && selectedTurnId ? selectedTurnId : undefined,
-      });
-      applyDetailPayload(data, selectedTurnId, followLatestTurn);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [apiBase, selectedSessionId, selectedTurnId, followLatestTurn, applyDetailPayload]);
-
-  // Poll session list
+  // A list filter must not hide a selected session's parent or children in the inspector.
+  const listQuery = selectedSessionId ? "" : query;
+  const listActive = !selectedSessionId && activeOnly;
   useEffect(() => {
-    const controller = new AbortController();
-    const run = () => {
-      fetchSessionList(apiBase, { query, activeOnly, signal: controller.signal })
-        .then(data => {
-          if (controller.signal.aborted) return;
-          setSettingsState(data.settings);
-          setSessions(data.sessions);
+    if (settingsBusy) return;
+    return pollSessions(async signal => {
+      try {
+        const data = await fetchSessionList(apiBase, { query: listQuery, activeOnly: listActive, signal });
+        if (signal.aborted) return;
+        setSettingsState(data.settings);
+        setSessions(data.sessions);
+        setListError(null);
+      } catch (err) {
+        if (!signal.aborted) setListError(err instanceof Error ? err.message : String(err));
+      }
+    }, autoRefresh);
+  }, [apiBase, listQuery, listActive, autoRefresh, refresh, settingsBusy]);
+
+  // The detail endpoint already includes the selected turn. A second, uncancelled fetch
+  // could replace the new prompt with a late response from another session.
+  useEffect(() => {
+    if (!selectedSessionId || settingsBusy) return;
+    return pollSessions(async signal => {
+      try {
+        const data = await fetchSessionDetail(apiBase, selectedSessionId, { turnId: pinnedTurnId ?? undefined, signal });
+        if (!signal.aborted) applyDetailPayload(data, pinnedTurnId);
+      } catch (err) {
+        if (signal.aborted) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("404")) {
+          setNotFoundSessionId(selectedSessionId);
+          setDetail(null);
+          setSelectedTurn(null);
+          setSelectedTurnId(null);
+          setFollowLatestTurn(true);
           setError(null);
-        })
-        .catch(err => {
-          if (controller.signal.aborted) return;
-          setError(err instanceof Error ? err.message : String(err));
-        });
-    };
-    run();
-    if (!autoRefresh) return () => controller.abort();
-    const timer = window.setInterval(run, POLL_INTERVAL_MS);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [apiBase, query, activeOnly, autoRefresh]);
-
-  // Poll selected session detail (tree + selected/latest turn)
-  useEffect(() => {
-    if (!selectedSessionId) return;
-    const controller = new AbortController();
-    const run = () => {
-      fetchSessionDetail(apiBase, selectedSessionId, {
-        turnId: !followLatestTurn && selectedTurnId ? selectedTurnId : undefined,
-        signal: controller.signal,
-      })
-        .then(data => {
-          if (controller.signal.aborted) return;
-          applyDetailPayload(data, selectedTurnId, followLatestTurn);
-        })
-        .catch(err => {
-          if (controller.signal.aborted) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes("session_not_found") || msg.includes("404")) {
-            setNotFoundSessionId(selectedSessionId);
-            setError(null);
-          } else {
-            setError(msg);
-          }
-        });
-    };
-    run();
-    if (!autoRefresh) return () => controller.abort();
-    const timer = window.setInterval(run, POLL_INTERVAL_MS);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [apiBase, selectedSessionId, selectedTurnId, followLatestTurn, autoRefresh, applyDetailPayload]);
+        } else {
+          setError(msg);
+        }
+      }
+    }, autoRefresh);
+  }, [apiBase, selectedSessionId, pinnedTurnId, autoRefresh, refresh, settingsBusy, applyDetailPayload]);
 
   // Scroll-spy for center prompt pane -> right-hand outline + debounced scroll-position persistence
   useEffect(() => {
@@ -396,34 +375,11 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     };
   }, [selectedTurn, collapsedBlocks, persistCurrentSessionView]);
 
-  const handleSelectTurn = async (turnId: string) => {
-    if (!selectedSessionId || turnId === selectedTurnId) return;
-    const snapshot = captureScrollAnchor(promptScrollRef.current);
-    const prevTurn = turnRef.current;
-    const latestId = detail?.turns.at(-1)?.id;
-    const nextFollow = turnId === latestId;
-    setFollowLatestTurn(nextFollow);
+  const handleSelectTurn = (turnId: string) => {
+    if (turnId === selectedTurnId && !error) return;
+    if (turnId === selectedTurnId) setRefresh(value => value + 1);
+    setFollowLatestTurn(turnId === detail?.turns.at(-1)?.id);
     setSelectedTurnId(turnId);
-    setTurnLoading(true);
-    try {
-      const nextTurn = await fetchSessionTurn(apiBase, selectedSessionId, turnId);
-      const action = decideTurnSwitchScroll(prevTurn, nextTurn, snapshot);
-      pendingScrollRef.current = { turnId: nextTurn.id, action };
-      if (action.kind === "jump-to-change") {
-        setCollapsedBlocks(prev => {
-          if (!prev.has(action.blockId)) return prev;
-          const next = new Set(prev);
-          next.delete(action.blockId);
-          return next;
-        });
-        flashBlock(action.blockId);
-      }
-      setSelectedTurn(nextTurn);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTurnLoading(false);
-    }
   };
 
   const handleToggleBlock = useCallback((blockId: string) => {
@@ -488,16 +444,17 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    setSettingsBusy(true);
     try {
       const res = await deleteSessionById(apiBase, sessionId);
       deleteSessionViewState(sessionId);
       setSettingsState(res.settings);
       setSessions(prev => prev.filter(s => s.id !== sessionId));
-      if (selectedSessionId === sessionId) {
-        closeSession();
-      }
+      if (sessionIdRef.current === sessionId) closeSession(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSettingsBusy(false);
     }
   };
 
@@ -505,10 +462,10 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
     setSettingsBusy(true);
     try {
       const res = await clearAllSessions(apiBase);
-      for (const s of sessions) deleteSessionViewState(s.id);
+      clearSessionViewStates();
       setSettingsState(res.settings);
       setSessions([]);
-      closeSession();
+      closeSession(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -536,7 +493,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
               <button
                 type="button"
                 className={quietButton}
-                onClick={closeSession}
+                onClick={() => closeSession()}
               >
                 <IconChevron className="size-3.5 rotate-180" />
                 <span>{t("sessions.backToList")}</span>
@@ -551,7 +508,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
                     {detail.summary.client && detail.summary.client !== "unknown" && (
                       <span>· {detail.summary.client}</span>
                     )}
-                    <span>· {t("sessions.turnCount", { count: detail.summary.turnCount })}</span>
+                    <span>· {t(detail.summary.turnCount === 1 ? "sessions.oneTurn" : "sessions.turnCount", { count: detail.summary.turnCount })}</span>
                   </div>
                 )}
               </div>
@@ -594,10 +551,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
           <button
             type="button"
             className={quietIconButton}
-            onClick={() => {
-              void refreshListNow();
-              void refreshDetailNow();
-            }}
+            onClick={() => setRefresh(value => value + 1)}
             aria-label={t("sessions.refresh")}
             title={t("sessions.refresh")}
           >
@@ -618,7 +572,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
         </div>
       </div>
 
-      {error && <Notice tone="err">{error}</Notice>}
+      {(error || listError) && <Notice tone="err">{error || listError}</Notice>}
 
       {notFoundSessionId && (
         <Notice tone="warn">
@@ -659,9 +613,12 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
 
           {detail && (
             <SessionTurnTree
+              session={detail.summary}
+              sessions={sessions}
+              onSelectSession={openSession}
               turns={detail.turns}
-              selectedTurnId={selectedTurnId}
-              onSelectTurn={id => { void handleSelectTurn(id); }}
+              selectedTurnId={selectedTurn?.id ?? null}
+              onSelectTurn={handleSelectTurn}
             />
           )}
 
@@ -677,7 +634,7 @@ export default function Sessions({ apiBase }: { apiBase: string }) {
             />
           ) : (
             <div className="si-col si-col-main flex items-center justify-center p-10 text-[13px] text-fg-muted">
-              {turnLoading ? t("common.loading") : t("sessions.selectTurnHint")}
+              {!detail && !error && !notFoundSessionId ? t("common.loading") : t("sessions.selectTurnHint")}
             </div>
           )}
 

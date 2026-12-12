@@ -303,6 +303,7 @@ export function parseResponseJsonToBlocks(
 export class SseResponseAccumulator {
   private readonly protocol: ResponseCaptureProtocol;
   private buffer = "";
+  private droppingFrame = false;
   private totalChars = 0;
   private upstreamResponseId?: string;
 
@@ -318,6 +319,7 @@ export class SseResponseAccumulator {
   private responsesFinalOutput: unknown[] | null = null;
   private readonly responsesItems = new Map<string, RawResponseItem>();
   private readonly responsesItemOrder: string[] = [];
+  private readonly itemKeys = new Map<number, string>();
   private responsesFallbackThinking = "";
   private responsesFallbackText = "";
 
@@ -327,20 +329,21 @@ export class SseResponseAccumulator {
 
   push(chunk: string): void {
     if (!chunk) return;
-    if (this.buffer.length + chunk.length > MAX_SSE_BUFFER_CHARS) {
-      // Keep only tail when an individual event is unexpectedly huge
-      this.buffer = (this.buffer + chunk).slice(-MAX_SSE_BUFFER_CHARS);
-    } else {
-      this.buffer += chunk;
+    // A single transport chunk can contain many complete events. Limit only the
+    // incomplete frame, otherwise a large read could erase message_start and its ID.
+    this.buffer += chunk;
+    const separator = /\r?\n\r?\n/g;
+    let offset = 0;
+    for (let match; (match = separator.exec(this.buffer));) {
+      if (!this.droppingFrame && match.index - offset <= MAX_SSE_BUFFER_CHARS) {
+        this.processFrame(this.buffer.slice(offset, match.index));
+      }
+      this.droppingFrame = false;
+      offset = separator.lastIndex;
     }
-
-    let boundary = this.findEventBoundary();
-    while (boundary !== -1) {
-      const frame = this.buffer.slice(0, boundary.index);
-      this.buffer = this.buffer.slice(boundary.index + boundary.len);
-      this.processFrame(frame);
-      boundary = this.findEventBoundary();
-    }
+    this.buffer = this.buffer.slice(offset);
+    if (this.buffer.length > MAX_SSE_BUFFER_CHARS) this.droppingFrame = true;
+    if (this.droppingFrame) this.buffer = this.buffer.slice(-3); // A CRLF separator can span reads.
   }
 
   getUpstreamResponseId(): string | undefined {
@@ -348,7 +351,7 @@ export class SseResponseAccumulator {
   }
 
   finish(redact = true): PromptBlock[] {
-    if (this.buffer.trim()) {
+    if (!this.droppingFrame && this.buffer.trim()) {
       this.processFrame(this.buffer);
       this.buffer = "";
     }
@@ -405,18 +408,10 @@ export class SseResponseAccumulator {
     return finalizeItemsToBlocks(items, redact);
   }
 
-  private findEventBoundary(): { index: number; len: number } | -1 {
-    const lf = this.buffer.indexOf("\n\n");
-    const crlf = this.buffer.indexOf("\r\n\r\n");
-    if (lf === -1 && crlf === -1) return -1;
-    if (lf !== -1 && (crlf === -1 || lf < crlf)) return { index: lf, len: 2 };
-    return { index: crlf, len: 4 };
-  }
-
   private appendBounded(cur: string, delta: string): string {
     if (!delta || this.totalChars >= MAX_RESPONSE_BLOCK_CHARS * 4) return cur;
     this.totalChars += delta.length;
-    return cur + delta;
+    return cur + delta.slice(0, Math.max(0, MAX_RESPONSE_BLOCK_CHARS - cur.length + 1));
   }
 
   private processFrame(frame: string): void {
@@ -541,10 +536,19 @@ export class SseResponseAccumulator {
       return;
     }
 
+    const index = typeof rec.output_index === "number" ? rec.output_index : undefined;
+    const itemKey = (id: unknown) => {
+      const explicit = typeof id === "string" && id ? id : undefined;
+      if (index === undefined) return explicit;
+      const key = this.itemKeys.get(index) ?? explicit ?? "idx-" + index;
+      this.itemKeys.set(index, key);
+      return key;
+    };
+
     if (type === "response.output_item.added" || type === "response.output_item.done") {
       const item = asRec(rec.item);
       if (!item) return;
-      const key = typeof item.id === "string" ? item.id : `idx-${String(rec.output_index ?? this.responsesItemOrder.length)}`;
+      const key = itemKey(item.id) ?? "idx-" + this.responsesItemOrder.length;
       const itemType = typeof item.type === "string" ? item.type : "";
       if (itemType === "reasoning") {
         const extracted = extractResponsesOutputItems([item])[0];
@@ -576,7 +580,7 @@ export class SseResponseAccumulator {
     }
 
     if (type === "response.output_text.delta" && typeof rec.delta === "string") {
-      const key = typeof rec.item_id === "string" ? rec.item_id : undefined;
+      const key = itemKey(rec.item_id);
       if (key) {
         const slot = this.ensureResponsesItem(key, () => ({ kind: "assistant", label: "Assistant", text: "" }));
         slot.text = this.appendBounded(slot.text, rec.delta);
@@ -587,7 +591,7 @@ export class SseResponseAccumulator {
     }
 
     if ((type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") && typeof rec.delta === "string") {
-      const key = typeof rec.item_id === "string" ? rec.item_id : undefined;
+      const key = itemKey(rec.item_id);
       if (key) {
         const slot = this.ensureResponsesItem(key, () => ({ kind: "thinking", label: "Thinking", text: "" }));
         slot.text = this.appendBounded(slot.text, rec.delta);
@@ -598,7 +602,7 @@ export class SseResponseAccumulator {
     }
 
     if ((type === "response.function_call_arguments.delta" || type === "response.custom_tool_call_input.delta") && typeof rec.delta === "string") {
-      const key = typeof rec.item_id === "string" ? rec.item_id : undefined;
+      const key = itemKey(rec.item_id);
       if (key) {
         const slot = this.ensureResponsesItem(key, () => ({ kind: "tool-call", label: "Tool Call", text: "" }));
         slot.text = this.appendBounded(slot.text, rec.delta);

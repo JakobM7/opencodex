@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  attachSessionTurnResponse,
   captureSessionTurn,
   clearCapturedSessions,
   computeCacheCutoff,
@@ -21,10 +22,14 @@ import {
 } from "../../src/session-inspector";
 import {
   recordSessionInspectorPayload,
+  rememberSessionInspectorIngress,
   wrapSessionInspectorResponse,
   type SessionInspectorLogContext,
 } from "../../src/session-inspector/request-log-hook";
 import { parseResponseJsonToBlocks, SseResponseAccumulator } from "../../src/session-inspector/response-capture";
+import { markBodyNonPersistable } from "../../src/responses/state/body-policy";
+import { requestTurnMetadata } from "../../src/server/responses/hard-lock-session-provenance";
+import { normalizeLogConversationId } from "../../src/server/request-log-conversation";
 import { handleSessionInspectorRoutes } from "../../src/server/management/session-inspector-routes";
 import type { ManagementContext } from "../../src/server/management/context";
 import type { OcxConfig } from "../../src/types";
@@ -750,9 +755,8 @@ describe("Session Inspector store, persistence, redaction, and management API", 
       output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Working tree is clean." }] }],
     }), { status: 200, headers: { "Content-Type": "application/json" } });
     const wrapped = wrapSessionInspectorResponse(ctx1, respJson, "openai-responses");
-    await wrapped.text();
-    // Allow microtask for JSON response capture to complete
-    await new Promise(r => setTimeout(r, 10));
+    const delivered = new Response(wrapped.body, { headers: wrapped.headers });
+    expect(await delivered.json()).toMatchObject({ id: "resp_oai_1" });
 
     const ctx2: SessionInspectorLogContext = { provider: "openai", model: "gpt-5.4", client: "codex" };
     recordSessionInspectorPayload(ctx2, {
@@ -770,14 +774,9 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     const detail = getCapturedSessionDetail(list[0]!.id);
     expect(detail?.turns.length).toBe(2);
     expect(detail?.selectedTurn?.continuation?.mode).toBe("openai-previous-response");
-    expect(detail?.selectedTurn?.blocks.map(b => b.kind)).toEqual([
-      "system",
-      "tool-definitions",
-      "user",
-      "assistant",
-      "user",
-    ]);
-    expect(detail?.selectedTurn?.divergence.status).toBe("append-only");
+    // Responses chains input/output items. Top-level instructions and tools belong to that request.
+    expect(detail?.selectedTurn?.blocks.map(b => b.kind)).toEqual(["user", "assistant", "user"]);
+    expect(detail?.selectedTurn?.divergence.reason).toBe("system-changed");
 
     // Legacy persisted Claude Code delta session auto-repair on reload
     clearCapturedSessions();
@@ -1000,5 +999,245 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     const cappedDetail = getCapturedSessionDetail("conv-codex-parent");
     expect(cappedDetail?.turns.length).toBe(10);
     expect(cappedDetail?.turns.map(t => t.turnNumber)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+  });
+});
+
+describe("Session Inspector lineage", () => {
+  beforeEach(() => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+  });
+
+  const base = { model: "model", provider: "provider", payloadSource: "outbound" } as const;
+  const reply = (id: string, text: string, responseId: string) =>
+    attachSessionTurnResponse(id, parseResponseJsonToBlocks({
+      output: [{ type: "message", content: [{ type: "output_text", text }] }],
+    }, "openai-responses"), responseId);
+
+  test("binds forks to the referenced turn, even with identical prompts, and leaves missing history disconnected", () => {
+    for (const id of ["a", "b"]) {
+      captureSessionTurn({ ...base, requestId: id, conversationId: "root", body: { input: "same" } });
+      reply(id, id, "resp_" + id);
+    }
+    captureSessionTurn({ ...base, requestId: "c", conversationId: "root", body: { previous_response_id: "resp_a", input: "continue" } });
+    captureSessionTurn({ ...base, requestId: "d", conversationId: "root", body: { previous_response_id: "missing", input: "delta" } });
+    for (const reload of [false, true]) {
+      if (reload) resetSessionInspectorForTests();
+      const fork = getCapturedSessionTurn("root", "c")!;
+      expect(fork.tree.parentTurnId).toBe("a");
+      expect(fork.tree.branchReason).toBe("fork");
+      expect(fork.divergence.parentTurnId).toBe("a");
+      expect(fork.blocks.map(b => b.text)).toEqual(["same", "a", "continue"]);
+      const missing = getCapturedSessionTurn("root", "d")!;
+      expect(missing.blocks.map(b => b.text)).toEqual(["delta"]);
+      expect(missing.tree.parentTurnId).toBeNull();
+      expect(missing.continuation?.incomplete).toBe(true);
+    }
+  });
+
+  test("matches an orphan result to the only response with its call ID, across a restart and an intervening turn", () => {
+    for (const wireFormatHint of ["openai-responses", "anthropic"] as const) {
+      const claude = wireFormatHint === "anthropic";
+      const callId = "call-" + wireFormatHint;
+      captureSessionTurn({ ...base, requestId: callId, wireFormatHint,
+        body: claude ? { messages: [{ role: "user", content: "task" }] } : { input: "task" } });
+      const parent = listCapturedSessions().find(s => s.title === "task" && s.wireFormats.includes(wireFormatHint))!;
+      const output = claude ? { content: [{ type: "tool_use", id: callId, name: "Read", input: {} }] }
+        : { output: [{ type: "function_call", call_id: callId, name: "Read", arguments: "{}" }] };
+      attachSessionTurnResponse(callId, parseResponseJsonToBlocks(output, wireFormatHint));
+      captureSessionTurn({ ...base, requestId: "other-" + callId, wireFormatHint, body: claude
+        ? { messages: [{ role: "user", content: "other" }] } : { input: "other" } });
+      resetSessionInspectorForTests();
+      captureSessionTurn({ ...base, requestId: "result-" + callId, wireFormatHint, body: claude
+        ? { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: "ok" }] }] }
+        : { input: [{ type: "function_call_output", call_id: callId, output: "ok" }] } });
+      const turn = getCapturedSessionDetail(parent.id)?.selectedTurn;
+      expect(turn?.tree.parentTurnId).toBe(callId);
+      expect(turn?.continuation?.mode).toBe("inferred-delta");
+      expect(turn?.blocks.map(b => b.kind)).toEqual(["user", "tool-call", "tool-result"]);
+      expect(turn?.blocks.at(-1)?.toolName).toBe("Read");
+    }
+  });
+
+  test("a beta header alone never splices a standalone Messages request into prior history", () => {
+    for (const content of ["a", "b"]) {
+      captureSessionTurn({ ...base, requestId: content, conversationId: "thread", wireFormatHint: "anthropic",
+        headers: { "anthropic-beta": "message-threads-2026-08-12" },
+        body: { ...(content === "a" ? { system: "initial" } : {}), messages: [{ role: "user", content }] } });
+    }
+    resetSessionInspectorForTests();
+    expect(getCapturedSessionDetail("thread")?.selectedTurn?.blocks.map(b => b.text)).toEqual(["b"]);
+  });
+
+  test("keeps Claude Code teammates scoped to their session and links nested agents after wire translation", () => {
+    for (const root of ["root", "second"]) {
+      for (const agent of ["", "worker", "nested"]) {
+        const ctx = { ...base, client: "claude-code", conversationId: root };
+        recordSessionInspectorPayload(ctx, { payloadSource: "inbound-fallback",
+          headers: { "X-Claude-Code-Session-Id": root, "X-Claude-Code-Agent-Id": agent,
+            "X-Claude-Code-Parent-Agent-Id": agent === "nested" ? "worker" : "" },
+          body: { messages: [{ role: "user", content: "inbound" }] } });
+        recordSessionInspectorPayload(ctx, { payloadSource: "outbound", body: { input: agent || "main" } });
+      }
+    }
+    resetSessionInspectorForTests();
+    const list = listCapturedSessions();
+    expect(list).toHaveLength(6);
+    for (const root of ["root", "second"]) {
+      const worker = list.find(s => s.parentSessionId === root)!;
+      expect(worker.title).toBe("worker");
+      expect(worker.turnCount).toBe(1);
+      expect(list.find(s => s.parentSessionId === worker.id)?.title).toBe("nested");
+    }
+  });
+
+  test("moves an inbound fallback when Codex lineage arrives later and never reuses a stale continuation", () => {
+    captureSessionTurn({ ...base, requestId: "main", conversationId: "root", body: { input: "parent" } });
+    reply("main", "answer", "resp");
+    const ctx = { ...base, conversationId: "root" };
+    recordSessionInspectorPayload(ctx, { payloadSource: "inbound-fallback", body: { previous_response_id: "resp", input: "delta" } });
+    recordSessionInspectorPayload(ctx, { payloadSource: "outbound", headers: {
+      "x-codex-parent-thread-id": "parent", "thread-id": "child", "session_id": "child",
+    }, body: { input: "own task" } });
+    expect(getCapturedSessionDetail("root")?.turns).toHaveLength(1);
+    const child = listCapturedSessions().find(s => s.isSubagent)!;
+    expect(child.parentSessionId).toBe("root");
+    expect(getCapturedSessionDetail(child.id)?.selectedTurn?.continuation).toBeUndefined();
+    expect(getCapturedSessionDetail(child.id)?.selectedTurn?.blocks.map(b => b.text)).toEqual(["own task"]);
+  });
+
+  test("does not capture marked in-memory bodies or their serialized adapter replacements", () => {
+    const ctx = { ...base, conversationId: "root" };
+    const body = { input: "private task" };
+    markBodyNonPersistable(body);
+    recordSessionInspectorPayload(ctx, { payloadSource: "inbound-fallback", body });
+    recordSessionInspectorPayload(ctx, { payloadSource: "outbound", body: JSON.stringify(body) });
+    expect(listCapturedSessions()).toHaveLength(0);
+  });
+
+  test("a shared cache key is not a parent, but a per-frame Codex spawn is", () => {
+    const headers = new Headers({ "thread-id": "root", "x-codex-turn-metadata": JSON.stringify({
+      thread_id: "stale", subagent_kind: "thread_spawn", parent_thread_id: "other",
+    }) });
+    const main = { ...base, conversationId: "root" };
+    rememberSessionInspectorIngress(main, headers, () => requestTurnMetadata({}, headers, "websocket"));
+    recordSessionInspectorPayload(main, { payloadSource: "outbound", headers, body: { prompt_cache_key: "cohort", input: "main" } });
+    const child: SessionInspectorLogContext = { ...base, conversationId: "root" };
+    rememberSessionInspectorIngress(child, new Headers(), () => requestTurnMetadata({ client_metadata: { "x-codex-turn-metadata": JSON.stringify({
+      subagent_kind: "thread_spawn", thread_id: "worker", parent_thread_id: "root",
+    }) } }, headers, "websocket"));
+    recordSessionInspectorPayload(child, { payloadSource: "outbound", body: { input: "agent" } });
+    const sub = listCapturedSessions().find(s => s.isSubagent)!;
+    expect(sub.parentSessionId).toBe("root");
+    expect(sub.subagentThreadId).toBe("worker");
+    expect(getCapturedSessionDetail("root")?.summary.isSubagent).toBeUndefined();
+    reply(child.sessionInspectorTurnId!, "done", "unique");
+    captureSessionTurn({ ...base, conversationId: "root", requestId: "delta", body: { previous_response_id: "unique", input: "continue" } });
+    expect(getCapturedSessionDetail(sub.id)?.selectedTurn?.blocks.map(b => b.text)).toEqual(["agent", "done", "continue"]);
+    expect(getCapturedSessionDetail("root")?.turns).toHaveLength(1);
+  });
+
+  test("a cache key promoted to a routing session does not group unrelated requests or override a real thread", () => {
+    const key = "shared-cohort";
+    const headers = new Headers({ session_id: key });
+    for (const input of ["first", "second", "third", "fourth"]) {
+      const ctx = { ...base, conversationId: normalizeLogConversationId(key) };
+      const metadata = input === "third" || input === "fourth" ? { thread_id: "real-thread" } : undefined;
+      rememberSessionInspectorIngress(ctx, headers, () => metadata, key);
+      recordSessionInspectorPayload(ctx, { payloadSource: "outbound", headers, body: { prompt_cache_key: key, input } });
+    }
+    const list = listCapturedSessions();
+    expect(list.map(s => s.turnCount).sort()).toEqual([1, 1, 2]);
+    expect(list.some(s => s.isSubagent)).toBe(false);
+    expect(list.find(s => s.turnCount === 2)?.id).toBe(normalizeLogConversationId("real-thread")!);
+  });
+
+  test("ambiguous response IDs, other providers and independent identical first prompts cannot leak context", () => {
+    for (const id of ["one", "two"]) {
+      captureSessionTurn({ ...base, requestId: id, body: { input: "hello" } });
+      reply(id, id, "duplicate");
+    }
+    expect(listCapturedSessions()).toHaveLength(2);
+    const body = { previous_response_id: "duplicate", input: "new" };
+    captureSessionTurn({ ...base, requestId: "orphan", body });
+    captureSessionTurn({ ...base, requestId: "foreign", provider: "different", body });
+    const newSessions = listCapturedSessions().filter(s => s.title === "new");
+    expect(newSessions).toHaveLength(2);
+    for (const s of newSessions) expect(getCapturedSessionDetail(s.id)?.selectedTurn?.continuation?.incomplete).toBe(true);
+  });
+
+  test("a late response repairs its delta without duplicating assistant output after a full replay", () => {
+    const scoped = { ...base, conversationId: "root" };
+    captureSessionTurn({ ...scoped, requestId: "one", body: { input: "start" } });
+    captureSessionTurn({ ...scoped, requestId: "two", body: { previous_response_id: "one-id", input: "more" } });
+    reply("two", "another", "two-id");
+    finalizeSessionTurn({ requestId: "two", provider: "combo", status: 200, durationMs: 1 });
+    captureSessionTurn({ ...scoped, requestId: "dependent", body: { previous_response_id: "two-id", input: "next" } });
+    expect(getCapturedSessionTurn("root", "dependent")?.continuation?.incomplete).toBe(true);
+    reply("one", "hello", "one-id");
+    const dependent = getCapturedSessionTurn("root", "dependent")!;
+    expect(dependent.blocks.map(b => b.text)).toEqual(["start", "hello", "more", "another", "next"]);
+    expect(dependent.continuation?.incomplete).toBeUndefined();
+    expect(getCapturedSessionTurn("root", "two")?.blocks.map(b => b.text)).toEqual(["start", "hello", "more"]);
+    captureSessionTurn({ ...scoped, requestId: "three", body: {
+      previous_response_id: "one-id", input: [
+        { role: "user", content: "start" }, { role: "assistant", content: "hello" }, { role: "user", content: "again" },
+      ],
+    } });
+    expect(getCapturedSessionTurn("root", "three")?.blocks.map(b => b.text)).toEqual(["start", "hello", "again"]);
+  });
+
+  test("expanded Responses replay preserves the causal edge on a translated wire without adding messages", () => {
+    const chat = { ...base, wireFormatHint: "openai-chat" };
+    const body = { messages: [{ role: "user", content: "old" }] };
+    captureSessionTurn({ ...chat, requestId: "start", body });
+    reply("start", "hello", "id-expanded");
+    captureSessionTurn({ ...chat, requestId: "replay", replayedResponseId: "id-expanded", body: {
+      messages: [...body.messages, { role: "assistant", content: "hello" }, { role: "user", content: "next" }],
+    } });
+    resetSessionInspectorForTests();
+    expect(listCapturedSessions()).toHaveLength(1);
+    const turn = getCapturedSessionDetail(listCapturedSessions()[0]!.id)?.selectedTurn;
+    expect(turn?.tree.parentTurnId).toBe("start");
+    expect(turn?.blocks.map(b => b.text)).toEqual(["old", "hello", "next"]);
+    expect(turn?.continuation).toBeUndefined();
+  });
+
+  test("Responses conversation IDs survive object and string forms and disclose unavailable older context", () => {
+    captureSessionTurn({ ...base, requestId: "one", body: { conversation: "conv_sample", input: "first" } });
+    reply("one", "answer", "r-first");
+    finalizeSessionTurn({ requestId: "one", status: 200, durationMs: 1 });
+    captureSessionTurn({ ...base, requestId: "two", body: { conversation: { id: "conv_sample" }, input: "second" } });
+    const sessions = listCapturedSessions();
+    expect(sessions).toHaveLength(1);
+    const turn = getCapturedSessionDetail(sessions[0]!.id)?.selectedTurn;
+    expect(turn?.blocks.map(b => b.text)).toEqual(["first", "answer", "second"]);
+    expect(turn?.continuation?.incomplete).toBe(true);
+  });
+
+  test("stream capture keeps initial IDs on large reads and resolves tool deltas by output_index", () => {
+    const acc = new SseResponseAccumulator("openai-responses");
+    const frame = (data: object) => "data: " + JSON.stringify(data) + "\r\n\r\n";
+    acc.push(frame({ type: "response.created", response: { id: "preserved" } })
+      + frame({ type: "unused", data: "x".repeat(513_000) })
+      + frame({ type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "item", name: "Read", call_id: "c" } })
+      + frame({ type: "response.function_call_arguments.delta", output_index: 1, delta: '{"path":"file"}' }));
+    acc.push("data: " + "x".repeat(513_000) + "\r\n");
+    acc.push("\r\n" + frame({ type: "response.function_call_arguments.delta", output_index: 1, delta: "after-gap" }));
+    expect(acc.getUpstreamResponseId()).toBe("preserved");
+    const blocks = acc.finish();
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.text).toContain("file");
+    expect(blocks[0]?.text).toContain("after-gap");
+  });
+
+  test("settings stop unfinished captures, and redaction keeps raw JSON parseable", () => {
+    captureSessionTurn({ ...base, conversationId: "scoped", requestId: "first", body: {
+      input: "test", api_key: "test-value", data: "data:image/png;base64," + "A".repeat(1200),
+    } });
+    updateSessionInspectorSettings({ enabled: false });
+    expect(listCapturedSessions()[0]?.inFlightCount).toBe(0);
+    const raw = JSON.parse(getCapturedSessionDetail("scoped")!.selectedTurn!.rawBodyJson!);
+    expect(raw.api_key).toBe("[REDACTED]");
+    expect(raw.data.length).toBeLessThan(80);
   });
 });

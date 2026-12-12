@@ -401,7 +401,13 @@ export function PromptInspector({
                 {t("sessions.automaticCacheBadge", { ttl: turn.cacheCutoff.automaticCacheControl.ttl ?? "5m" })}
               </span>
             )}
-            {turn.continuation && (
+            {turn.continuation?.incomplete && (
+              <span className="si-pill si-pill--warn">{t("sessions.incompleteContext")}</span>
+            )}
+            {turn.continuation?.mode === "inferred-delta" && turn.continuation.parentTurnId && (
+              <span className="si-pill si-pill--subtle">{t("sessions.inferredContext")}</span>
+            )}
+            {turn.continuation && !turn.continuation.incomplete && (
               <span
                 className="si-pill si-pill--subtle"
                 title={t("sessions.threadDeltaTooltip", {

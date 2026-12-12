@@ -80,6 +80,12 @@ export function deleteSessionViewState(sessionId: string): void {
   if (memoryStore.delete(sessionId)) persistAll();
 }
 
+export function clearSessionViewStates(): void {
+  memoryStore.clear();
+  hydratedFromStorage = true;
+  persistAll();
+}
+
 export function resetSessionViewMemoryForTests(): void {
   memoryStore.clear();
   hydratedFromStorage = false;

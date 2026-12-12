@@ -4,6 +4,10 @@
  * correlating outbound/inbound prompts and streaming/JSON model responses via `logCtx`.
  */
 import { randomUUID } from "node:crypto";
+import type { AdapterRequest } from "../adapters/base";
+import type { OcxParsedRequest } from "../types";
+import { isBodyNonPersistable } from "../responses/state/body-policy";
+import { inspectorIdentity, type InspectorIdentity } from "./lineage";
 import {
   attachSessionTurnResponse,
   captureSessionTurn,
@@ -31,10 +35,45 @@ export interface SessionInspectorLogContext {
   sessionInspectorResponseWrapped?: boolean;
 }
 
+const MAX_JSON_RESPONSE_CHARS = 8 * 1024 * 1024;
+
+// Keep ingress attribution local to this diagnostic. Never forward agent headers to a provider.
+const ingress = new WeakMap<SessionInspectorLogContext, InspectorIdentity>();
+const excluded = new WeakSet<SessionInspectorLogContext>();
+
+export function rememberSessionInspectorIngress(
+  logCtx: SessionInspectorLogContext, headers: Headers,
+  readTurnMetadata?: () => Readonly<Record<string, unknown>> | null | undefined,
+  promotedSessionId?: string,
+): void {
+  if (!isSessionInspectorEnabled() || ingress.has(logCtx)) return;
+  ingress.set(logCtx, inspectorIdentity(headers, readTurnMetadata?.(), promotedSessionId));
+}
+
+/** Both Responses dispatch paths must carry the original retention policy and replay ID. */
+export function recordSessionInspectorAdapterRequest(
+  logCtx: SessionInspectorLogContext, parsed: OcxParsedRequest, request: AdapterRequest,
+  provider: string, wireFormatHint: string,
+): void {
+  recordSessionInspectorPayload(logCtx, {
+    replayedResponseId: parsed._previousResponseInputExpanded ? parsed.previousResponseId : undefined,
+    sourceBody: parsed._rawBody,
+    body: request.body,
+    headers: request.headers,
+    endpointUrl: request.url,
+    provider,
+    model: parsed.modelId,
+    wireFormatHint,
+    payloadSource: "outbound",
+  });
+}
+
 export function recordSessionInspectorPayload(
   logCtx: SessionInspectorLogContext,
   input: {
     body: unknown;
+    sourceBody?: unknown;
+    replayedResponseId?: string;
     headers?: HeadersInit;
     endpointUrl?: string;
     provider?: string;
@@ -43,10 +82,13 @@ export function recordSessionInspectorPayload(
     payloadSource: "outbound" | "inbound-fallback";
   },
 ): void {
-  if (!isSessionInspectorEnabled()) return;
+  if (isBodyNonPersistable(input.body) || isBodyNonPersistable(input.sourceBody)) excluded.add(logCtx);
+  if (excluded.has(logCtx) || !isSessionInspectorEnabled()) return;
   const turnId = (logCtx.sessionInspectorTurnId ??= randomUUID());
   captureSessionTurn({
     requestId: turnId,
+    ingress: ingress.get(logCtx),
+    replayedResponseId: input.replayedResponseId,
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
     provider: input.provider ?? logCtx.provider,
     model: input.model ?? logCtx.model,
@@ -103,84 +145,82 @@ export function wrapSessionInspectorResponse(
     || response.status < 200
     || response.status >= 300
     || !response.body
+    || response.body.locked
+    || response.bodyUsed
   ) {
     return response;
   }
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const json = contentType.includes("application/json");
+  if (!json && !contentType.includes("text/event-stream")) return response;
   const redact = shouldRedactSessionInspectorSecrets();
+  logCtx.sessionInspectorResponseWrapped = true;
 
-  if (contentType.includes("application/json")) {
-    logCtx.sessionInspectorResponseWrapped = true;
+  // In Bun cloning a Response after reading .body can leave a later middleware's
+  // new Response(response.body) empty. Forward each chunk once, with backpressure.
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const sse = json ? undefined : new SseResponseAccumulator(protocol);
+  let raw = "";
+  let finished = false;
+
+  function consume(chunk: Uint8Array) {
+    if (finished) return;
+    const text = decoder.decode(chunk, { stream: true });
+    if (sse) sse.push(text);
+    else if (raw.length + text.length <= MAX_JSON_RESPONSE_CHARS) raw += text;
+    else {
+      raw = "";
+      finished = true;
+    }
+  }
+
+  const flushAccumulated = () => {
+    if (finished) return;
+    finished = true;
     try {
-      const cloned = response.clone();
-      void cloned.text().then(raw => {
-        try {
-          const parsed = JSON.parse(raw);
-          const blocks = parseResponseJsonToBlocks(parsed, protocol, redact);
-          const upstreamResponseId = extractResponseIdFromJson(parsed, protocol);
-          if (blocks.length > 0 || upstreamResponseId) {
-            attachSessionTurnResponse(turnId, blocks, upstreamResponseId);
-          }
-        } catch { /* ignore malformed JSON */ }
-      }).catch(() => {});
-    } catch { /* response body already locked/used */ }
-    return response;
-  }
+      const tail = decoder.decode();
+      if (sse) {
+        if (tail) sse.push(tail);
+        attachSessionTurnResponse(turnId, sse.finish(redact), sse.getUpstreamResponseId());
+      } else {
+        const parsed = JSON.parse(raw + tail);
+        attachSessionTurnResponse(turnId, parseResponseJsonToBlocks(parsed, protocol, redact),
+          extractResponseIdFromJson(parsed, protocol));
+      }
+    } catch { /* malformed or partial payloads must not disrupt delivery */ }
+  };
 
-  if (contentType.includes("text/event-stream")) {
-    logCtx.sessionInspectorResponseWrapped = true;
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    const accumulator = new SseResponseAccumulator(protocol);
-    let flushed = false;
-
-    const flushAccumulated = () => {
-      if (flushed) return;
-      flushed = true;
+  const tapped = new ReadableStream<Uint8Array>({
+    async pull(controller) {
       try {
-        const tail = decoder.decode();
-        if (tail) accumulator.push(tail);
-        const blocks = accumulator.finish(redact);
-        const upstreamResponseId = accumulator.getUpstreamResponseId();
-        if (blocks.length > 0 || upstreamResponseId) {
-          attachSessionTurnResponse(turnId, blocks, upstreamResponseId);
-        }
-      } catch { /* capture must never disrupt stream */ }
-    };
-
-    const tapped = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const { done, value } = await reader.read();
-          if (done) {
-            flushAccumulated();
-            controller.close();
-            return;
-          }
-          if (value && value.byteLength > 0) {
-            controller.enqueue(value);
-            try {
-              accumulator.push(decoder.decode(value, { stream: true }));
-            } catch { /* diagnostics only */ }
-          }
-        } catch (err) {
+        const { done, value } = await reader.read();
+        if (done) {
           flushAccumulated();
-          controller.error(err);
+          controller.close();
+          return;
         }
-      },
-      cancel(reason) {
+        if (value && value.byteLength > 0) {
+          controller.enqueue(value);
+          try {
+            consume(value);
+          } catch { /* diagnostics only */ }
+        }
+      } catch (err) {
         flushAccumulated();
-        return reader.cancel(reason);
-      },
-    });
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      flushAccumulated();
+      return reader.cancel(reason);
+    },
+  });
 
-    return new Response(tapped, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  }
-
-  return response;
+  return new Response(tapped, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }

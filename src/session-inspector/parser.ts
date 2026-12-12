@@ -8,7 +8,7 @@
  * the right-hand outline, and avoiding base64 binary bloat.
  */
 import { createHash } from "node:crypto";
-import { redactSecretString } from "../lib/redact";
+import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN, redactSecretString } from "../lib/redact";
 import { estimateTokens } from "../lib/token-estimate";
 import type {
   CacheBreakpointInfo,
@@ -265,7 +265,9 @@ function stripLargeBase64(value: unknown, redact: boolean, depth = 0): unknown {
   const rec = value as Rec;
   const out: Rec = {};
   for (const [k, v] of Object.entries(rec)) {
-    if ((k === "data" || k === "encrypted_content" || k === "signature") && typeof v === "string" && v.length > 256) {
+    if (redact && SENSITIVE_KEY_PATTERN.test(k) && typeof v === "string") {
+      out[k] = REDACTED_SECRET;
+    } else if ((k === "data" || k === "encrypted_content" || k === "signature") && typeof v === "string" && v.length > 256) {
       out[k] = `[${k}: ${v.length} chars]`;
     } else {
       out[k] = stripLargeBase64(v, redact, depth + 1);
@@ -293,7 +295,7 @@ export function detectWireFormat(body: Rec, hint?: string): WireFormat {
 
   if ("input" in body || "instructions" in body) return "openai-responses";
   if ("contents" in body || "systemInstruction" in body || "system_instruction" in body) return "google";
-  if ("system" in body && Array.isArray(body.messages)) return "anthropic";
+  if (("system" in body || isRec(body.thread)) && Array.isArray(body.messages)) return "anthropic";
   if (Array.isArray(body.messages)) {
     // Check if messages use Anthropic content block types
     for (const msg of body.messages) {
@@ -378,7 +380,7 @@ export interface TurnContinuationHint {
   threadCreate?: boolean;
 }
 
-function extractTurnContinuationHint(body: Rec, wireFormat: WireFormat): TurnContinuationHint | undefined {
+export function extractTurnContinuationHint(body: Rec, wireFormat: WireFormat): TurnContinuationHint | undefined {
   if (wireFormat === "anthropic" && isRec(body.thread)) {
     const threadType = typeof body.thread.type === "string" ? body.thread.type.trim().toLowerCase() : "";
     if (threadType === "continue") {
@@ -1301,6 +1303,12 @@ export function parsePromptPayload(
   });
 
   const requestMetadata: Record<string, unknown> = {};
+  if (wireFormat === "openai-responses") {
+    const conversation = isRec(body.conversation) ? body.conversation.id : body.conversation;
+    if (typeof conversation === "string" && conversation.trim()) {
+      requestMetadata.conversationDigest = createHash("sha256").update(conversation.trim()).digest("hex").slice(0, 32);
+    }
+  }
   for (const key of REQUEST_METADATA_KEYS) {
     if (body[key] !== undefined) {
       requestMetadata[key] = stripLargeBase64(body[key], redact);
@@ -1325,6 +1333,10 @@ export function parsePromptPayload(
 
   const automaticCacheControl = wireFormat === "anthropic" ? readCacheControl(body) : undefined;
   const continuationHint = extractTurnContinuationHint(body, wireFormat);
+  if (continuationHint?.previousResponseId && wireFormat === "anthropic") {
+    // Some clients put only the link in diagnostics. Retain the link, never that whole object.
+    requestMetadata.thread = { ...requestMetadata.thread as Rec, previous_message_id: continuationHint.previousResponseId };
+  }
 
   return {
     wireFormat,

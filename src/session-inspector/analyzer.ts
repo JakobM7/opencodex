@@ -90,7 +90,7 @@ function blocksMatchForPrefix(left: PromptBlock, right: PromptBlock): boolean {
     if (left.kind !== right.kind) return false;
     if (left.toolName !== right.toolName || left.toolCallId !== right.toolCallId) return false;
     if (left.kind === "tool-definitions") {
-      return left.toolCount === right.toolCount && left.preview === right.preview;
+      return false; // Equal names and counts do not imply equal schemas.
     }
     const lt = (left.text ?? "").trim();
     const rt = (right.text ?? "").trim();
@@ -321,9 +321,12 @@ export function computeCacheCutoff(input: {
  */
 export function placeTurnInTree(
   existingTurns: readonly CapturedTurn[],
-  candidate: Pick<CapturedTurn, "blocks" | "settingsSnapshot" | "settingsFingerprint">,
+  candidate: Pick<CapturedTurn, "blocks" | "settingsSnapshot" | "settingsFingerprint" | "continuation" | "replayParentTurnId">,
 ): { tree: TurnTreePosition; divergence: PrefixDivergence } {
-  if (existingTurns.length === 0) {
+  const link = candidate.continuation;
+  const parentId = link?.parentTurnId ?? candidate.replayParentTurnId;
+  const parent = parentId ? existingTurns.find(t => t.id === parentId) : undefined;
+  if (!existingTurns.length || ((link || parentId) && !parent)) {
     return {
       tree: {
         parentTurnId: null,
@@ -334,6 +337,8 @@ export function placeTurnInTree(
       divergence: computePrefixDivergence(undefined, candidate),
     };
   }
+
+  if (parent) return placeOnParent(existingTurns, parent, computePrefixDivergence(parent, candidate));
 
   const prev = existingTurns[existingTurns.length - 1]!;
   const prevDiv = computePrefixDivergence(prev, candidate);
@@ -378,30 +383,7 @@ export function placeTurnInTree(
   );
 
   if (bestClearlyBeatsPrev && bestAncestor && bestAncestorDiv) {
-    const existingChildren = existingTurns.filter(t => t.tree.parentTurnId === bestAncestor!.id).length;
-    if (existingChildren === 0) {
-      // Continuing an active branch tip (no sibling child yet) — stay on that same branch without creating a false fork!
-      return {
-        tree: {
-          parentTurnId: bestAncestor.id,
-          branchId: bestAncestor.tree.branchId,
-          branchDepth: bestAncestor.tree.branchDepth,
-          isBranchPoint: false,
-        },
-        divergence: bestAncestorDiv,
-      };
-    }
-    const branchIndex = existingChildren + 1;
-    return {
-      tree: {
-        parentTurnId: bestAncestor.id,
-        branchId: `branch-${bestAncestor.turnNumber}-${branchIndex}`,
-        branchDepth: Math.min(3, bestAncestor.tree.branchDepth + 1),
-        isBranchPoint: true,
-        branchReason: "fork",
-      },
-      divergence: bestAncestorDiv,
-    };
+    return placeOnParent(existingTurns, bestAncestor, bestAncestorDiv);
   }
 
   // 3. Minor in-place edit on the immediately preceding turn -> stay on the same branch line
@@ -451,4 +433,16 @@ export function placeTurnInTree(
     },
     divergence: prevDiv,
   };
+}
+
+function placeOnParent(existing: readonly CapturedTurn[], parent: CapturedTurn, divergence: PrefixDivergence) {
+  const children = existing.filter(t => t.tree.parentTurnId === parent.id).length;
+  const tree: TurnTreePosition = {
+    parentTurnId: parent.id,
+    branchId: children ? `branch-${parent.turnNumber}-${children + 1}` : parent.tree.branchId,
+    branchDepth: parent.tree.branchDepth + (children ? 1 : 0),
+    isBranchPoint: children > 0,
+    ...(children ? { branchReason: "fork" } : {}),
+  };
+  return { tree, divergence };
 }

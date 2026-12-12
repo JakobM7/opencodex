@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
 import { resolveAppHashChange } from "../src/app-routing";
 import { MarkdownBlockBody } from "../src/components/session-inspector/MarkdownBlockBody";
+import { sessionRows } from "../src/components/session-inspector/tree-layout";
 import { buildBlockOutlineTree } from "../src/components/session-inspector/markdown-parser";
 import { PromptOutline } from "../src/components/session-inspector/PromptOutline";
 import {
@@ -13,7 +14,7 @@ import {
   resetSessionViewMemoryForTests,
   saveSessionViewState,
 } from "../src/components/session-inspector/scroll-memory";
-import type { CapturedTurn } from "../src/components/session-inspector/api";
+import type { CapturedTurn, SessionSummary } from "../src/components/session-inspector/api";
 import Sessions from "../src/pages/Sessions";
 
 const globals = ["document", "window", "navigator", "localStorage", "HTMLElement", "Node", "Element", "IS_REACT_ACT_ENVIRONMENT"] as const;
@@ -52,7 +53,7 @@ afterEach(async () => {
 });
 
 describe("Sessions page", () => {
-  test("lists sessions and opens the 3-column inspector with tree, divergence banner, cache cutoff, and outline", async () => {
+  test("lists sessions and opens the inspector with tree, divergence banner, cache cutoff, and outline", async () => {
     const settings = {
       settings: { enabled: true, persistToDisk: true, maxSessions: 40, maxTurnsPerSession: 120, maxDiskMb: 64, redactSecrets: true },
       effectiveEnabled: true,
@@ -61,7 +62,7 @@ describe("Sessions page", () => {
       activeSessionCount: 1,
       storageBytes: 4096,
     };
-    const summary = {
+    const summary: SessionSummary = {
       id: "sess-demo-1",
       title: "Explain prompt caching",
       client: "claude-code",
@@ -170,7 +171,20 @@ describe("Sessions page", () => {
       tree: { parentTurnId: "turn-1", branchId: "main", branchDepth: 0, isBranchPoint: false },
     };
 
+    const child = { ...summary, id: "worker", title: "Worker task", parentSessionId: summary.id, isSubagent: true };
+    const nested = { ...child, id: "nested", parentSessionId: child.id };
+    expect(sessionRows([nested, child, summary]).map(r => r.depth)).toEqual([0, 1, 2]);
+    expect(sessionRows([nested])[0]?.depth).toBe(0);
+    let resolveSlow: ((r: Response) => void) | undefined;
     globalThis.fetch = (async (input: string | URL | Request) => {
+      if (String(input).includes("turnId=turn-1")) {
+        return new Promise<Response>(resolve => { resolveSlow = resolve; });
+      }
+      if (String(input).includes("sessions/worker")) {
+        const worker = { ...turn2, id: "child-turn", model: "worker-model",
+          continuation: { mode: "inferred-delta", incomplete: true, deltaBlockCount: 1, inheritedBlockCount: 0 } };
+        return Response.json({ summary: child, turns: [worker], selectedTurn: worker });
+      }
       const url = String(input);
       if (url.includes("/api/session-inspector/sessions/sess-demo-1")) {
         return new Response(JSON.stringify({
@@ -193,7 +207,7 @@ describe("Sessions page", () => {
           selectedTurn: turn2,
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
-      return new Response(JSON.stringify({ generatedAt: Date.now(), settings, sessions: [summary] }), {
+      return new Response(JSON.stringify({ generatedAt: Date.now(), settings, sessions: [child, summary] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
@@ -209,9 +223,10 @@ describe("Sessions page", () => {
     await act(async () => { await new Promise(r => setTimeout(r, 20)); });
 
     expect(host.textContent).toContain("Explain prompt caching");
-    expect(host.textContent).toContain("1 breaks");
+    expect(host.textContent).toContain("1 break");
+    expect(host.textContent).not.toContain("1 breaks");
 
-    // Click session row to open the 3-column inspector
+    // Click the session row to open the inspector
     const sessionBtn = [...host.querySelectorAll("button")].find(b => b.textContent?.includes("Explain prompt caching"));
     expect(sessionBtn).toBeDefined();
     await act(async () => { sessionBtn!.click(); });
@@ -237,6 +252,18 @@ describe("Sessions page", () => {
     expect(expandBtn).not.toBeNull();
     await act(async () => { expandBtn!.click(); });
     expect(host.querySelector(".si-col-sessions--collapsed")).toBeNull();
+
+    await act(async () => { host.querySelector<HTMLButtonElement>(".si-tree-row")!.click(); });
+    expect(resolveSlow).toBeDefined();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>(".si-col-tree details button")!.click();
+    });
+    expect(host.querySelector(".si-col-main")?.textContent).toContain("Partial context");
+    await act(async () => { resolveSlow!(Response.json({ summary, turns: [], selectedTurn: turn2 })); });
+    expect(host.querySelector(".si-col-main")?.textContent).toContain("worker-model");
+    expect(host.querySelector(".si-col-tree button")?.textContent).toContain("Parent session");
+    await act(async () => { host.querySelector<HTMLButtonElement>(".si-col-tree button")!.click(); });
+    expect(host.querySelector(".si-col-tree details button")?.textContent).toContain("Worker task");
   });
 
   test("renders blockquotes, GFM tables, syntax-highlighted code blocks, and color-paired XML tags with toggleable formatting", async () => {

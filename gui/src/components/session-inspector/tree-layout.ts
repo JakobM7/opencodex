@@ -1,4 +1,4 @@
-import type { CapturedTurnSummary } from "./api";
+import type { CapturedTurnSummary, SessionSummary } from "./api";
 
 export const TREE_ROW_HEIGHT = 70;
 export const TREE_LANE_SPACING = 14;
@@ -92,4 +92,37 @@ export function buildTreeConnectorPath(px: number, py: number, x: number, y: num
   const bendStart = Math.max(py + 6, y - 22);
   const midY = bendStart + (y - bendStart) * 0.5;
   return `${SVG_MOVE} ${px} ${py} ${SVG_LINE} ${px} ${bendStart} ${SVG_CURVE} ${px} ${midY}, ${x} ${midY}, ${x} ${y}`;
+}
+
+/** Keep each family together, ordered by the most recently active member. */
+export function sessionRows(sessions: readonly SessionSummary[]) {
+  const byId = new Map(sessions.map(s => [s.id, s]));
+  const children = new Map<string, SessionSummary[]>();
+  for (const session of sessions) {
+    if (!session.parentSessionId) continue;
+    const siblings = children.get(session.parentSessionId) ?? [];
+    siblings.push(session);
+    children.set(session.parentSessionId, siblings);
+  }
+  const seen = new Set<string>();
+  const rows: Array<{ session: SessionSummary; depth: number }> = [];
+  function visit(session: SessionSummary, depth: number) {
+    if (seen.has(session.id)) return;
+    seen.add(session.id);
+    rows.push({ session, depth });
+    for (const child of children.get(session.id) ?? []) visit(child, depth + 1);
+  }
+  for (const session of sessions) {
+    if (seen.has(session.id)) continue;
+    let root = session;
+    const path = new Set<string>();
+    while (root.parentSessionId && !path.has(root.id)) {
+      path.add(root.id);
+      const parent = byId.get(root.parentSessionId);
+      if (!parent) break; // Parent filtered, deleted or outside the retention window.
+      root = parent;
+    }
+    visit(root, 0);
+  }
+  return rows;
 }

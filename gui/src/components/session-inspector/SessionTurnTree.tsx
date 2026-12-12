@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useI18n } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { cn } from "@/lib/utils";
-import type { CapturedTurnSummary } from "./api";
+import type { CapturedTurnSummary, SessionSummary } from "./api";
 import {
   buildTreeConnectorPath,
   computeSwimlaneLayout,
@@ -14,6 +14,9 @@ import {
 
 interface SessionTurnTreeProps {
   turns: CapturedTurnSummary[];
+  session: SessionSummary;
+  sessions: SessionSummary[];
+  onSelectSession: (id: string) => void;
   selectedTurnId: string | null;
   onSelectTurn: (turnId: string) => void;
 }
@@ -26,13 +29,17 @@ function formatClock(ts: number): string {
   }
 }
 
-export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: SessionTurnTreeProps) {
+export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn, session, sessions, onSelectSession }: SessionTurnTreeProps) {
   const { t, locale } = useI18n();
   const { laneByIndex, parentIdxByIndex, maxLane } = useMemo(
     () => computeSwimlaneLayout(turns),
     [turns],
   );
-  const railWidth = TREE_BASE_X + maxLane * TREE_LANE_SPACING + 12;
+  const parent = sessions.find(s => s.id !== session.id && s.id === session.parentSessionId);
+  const children = sessions.filter(s => s.id !== session.id && s.parentSessionId === session.id);
+  // Keep the text column readable even on a large fan-out.
+  const spacing = Math.min(TREE_LANE_SPACING, 70 / Math.max(1, maxLane));
+  const railWidth = TREE_BASE_X + maxLane * spacing + 12;
   const totalHeight = Math.max(TREE_ROW_HEIGHT, turns.length * TREE_ROW_HEIGHT);
 
   return (
@@ -40,10 +47,32 @@ export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: Session
       <div className="si-col-head">
         <span className="si-col-title">{t("sessions.treeTitle")}</span>
         <span className="text-[11.5px] text-fg-subtle tabular-nums">
-          {t("sessions.turnCount", { count: turns.length })}
+          {t(turns.length === 1 ? "sessions.oneTurn" : "sessions.turnCount", { count: turns.length })}
         </span>
       </div>
 
+      {parent && (
+        <button type="button" className="si-mini-btn mx-2 my-1 min-w-0" onClick={() => onSelectSession(parent.id)}
+          title={parent.title}>
+          <span className="shrink-0">{t("sessions.parentSession")}</span>
+          <span className="truncate text-fg">{parent.title}</span>
+        </button>
+      )}
+      {children.length > 0 && (
+        <details className="mx-2 my-1 max-h-40 overflow-auto text-label" key={session.id}>
+          <summary className="cursor-pointer py-1 text-fg-muted">
+            {t("nav.subagents")} ({children.length})
+          </summary>
+          {children.map(child => (
+            <button type="button" key={child.id}
+              className="si-mini-btn mb-1 w-full min-w-0 text-left"
+              title={child.title} onClick={() => onSelectSession(child.id)}>
+              <span className="truncate text-fg">{child.title}</span>
+              <span className="ml-auto font-mono">{child.id.slice(-6)}</span>
+            </button>
+          ))}
+        </details>
+      )}
       <div className="si-col-scroll">
         <div className="si-tree-wrap" style={{ minHeight: `${totalHeight}px` }}>
           <svg
@@ -59,9 +88,9 @@ export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: Session
                 if (parentIdx === undefined) return null;
                 const lane = laneByIndex[idx] ?? 0;
                 const parentLane = laneByIndex[parentIdx] ?? 0;
-                const x = TREE_BASE_X + lane * TREE_LANE_SPACING;
+                const x = TREE_BASE_X + lane * spacing;
                 const y = idx * TREE_ROW_HEIGHT + TREE_ROW_HEIGHT / 2;
-                const px = TREE_BASE_X + parentLane * TREE_LANE_SPACING;
+                const px = TREE_BASE_X + parentLane * spacing;
                 const py = parentIdx * TREE_ROW_HEIGHT + TREE_ROW_HEIGHT / 2;
                 const isDiverged = turn.divergence.status === "diverged"
                   && turn.tree.branchReason !== "compacted";
@@ -87,7 +116,7 @@ export function SessionTurnTree({ turns, selectedTurnId, onSelectTurn }: Session
             <g>
               {turns.map((turn, idx) => {
                 const lane = laneByIndex[idx] ?? 0;
-                const x = TREE_BASE_X + lane * TREE_LANE_SPACING;
+                const x = TREE_BASE_X + lane * spacing;
                 const y = idx * TREE_ROW_HEIGHT + TREE_ROW_HEIGHT / 2;
                 const selected = turn.id === selectedTurnId;
                 const isDiverged = turn.divergence.status === "diverged"

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useI18n, type TFn } from "../../i18n/shared";
 import { IconChevron, IconPanelLeft, IconSearch } from "../../icons";
 import { cn } from "@/lib/utils";
+import { sessionRows } from "./tree-layout";
 import { relativeAgeParts, type SessionSummary } from "./api";
 
 interface SessionCompactSidebarProps {
@@ -98,12 +99,12 @@ export function SessionCompactSidebar({
           </div>
         ) : (
           <ul className="si-rail-list">
-            {visible.map(session => {
+            {sessionRows(visible).map(({ session, depth }) => {
               const selected = session.id === selectedSessionId;
               const streaming = session.inFlightCount > 0;
               const primaryModel = session.models[0] ?? "";
               return (
-                <li key={session.id}>
+                <li key={session.id} style={{ marginInlineStart: Math.min(depth, 3) * 0.5 + "rem" }}>
                   <button
                     type="button"
                     aria-current={selected ? "page" : undefined}
@@ -140,10 +141,10 @@ export function SessionCompactSidebar({
                         {session.cacheBreakCount > 0 && (
                           <span
                             className="size-1.5 rounded-full bg-danger"
-                            title={t("sessions.cacheBreakCount", { count: session.cacheBreakCount })}
+                            title={t(session.cacheBreakCount === 1 ? "sessions.oneCacheBreak" : "sessions.cacheBreakCount", { count: session.cacheBreakCount })}
                           />
                         )}
-                        <span>{t("sessions.turnCount", { count: session.turnCount })}</span>
+                        <span>{t(session.turnCount === 1 ? "sessions.oneTurn" : "sessions.turnCount", { count: session.turnCount })}</span>
                         <span>· {formatCompactAge(session.lastActivityAt, t)}</span>
                       </span>
                     </div>

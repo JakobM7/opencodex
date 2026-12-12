@@ -25,16 +25,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { isBodyNonPersistable } from "../responses/state/body-policy";
 import { getConfigDir } from "../config";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
-import { redactSecretString } from "../lib/redact";
+import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN, redactSecretString } from "../lib/redact";
 import { computeCacheCutoff, placeTurnInTree } from "./analyzer";
-import { parsePromptPayload, type ParsedPromptPayload } from "./parser";
-import {
-  isInferredAnthropicDeltaTurn,
-  reconstructThreadContinuation,
-  repairSessionThreadContinuations,
-} from "./thread-reconstruct";
+import { parsePromptPayload } from "./parser";
+import { anonymousSessionId, inspectorIdentity, linkedSession, resolveAgent, subagentId, uniqueParent, type InspectorIdentity } from "./lineage";
+import { linkEvidence, repairSessionThreadContinuations, resolveTurnContext } from "./thread-reconstruct";
 import {
   DEFAULT_SESSION_INSPECTOR_SETTINGS,
   type CapturedTurn,
@@ -47,13 +45,11 @@ import {
   type SessionInspectorSettings,
   type SessionInspectorSettingsState,
   type SessionSummary,
-  type TurnContinuationMetadata,
   type WireFormat,
 } from "./types";
 
 const SESSION_INSPECTOR_ENV = "OPENCODEX_SESSION_INSPECTOR";
 const ACTIVE_WINDOW_MS = 5 * 60 * 1000;
-const FALLBACK_SESSION_WINDOW_MS = 30 * 60 * 1000;
 const MAX_RAW_BODY_JSON_CHARS = 512 * 1024;
 const MAX_RAW_BODY_TURNS_PER_SESSION = 3;
 const DISK_PRESSURE_MIN_TURNS_PER_SESSION = 20;
@@ -96,6 +92,8 @@ interface StoredSession {
   startedAt: number;
   lastActivityAt: number;
   turns: CapturedTurn[];
+  /** New captures are classified at ingress, before outbound headers can change. */
+  lineageResolved?: boolean;
 }
 
 interface PendingTurnCapture {
@@ -110,16 +108,7 @@ let cachedSettings: SessionInspectorSettings = { ...DEFAULT_SESSION_INSPECTOR_SE
 const sessions = new Map<string, StoredSession>();
 const pendingByRequestId = new Map<string, PendingTurnCapture>();
 const turnSessionIndex = new Map<string, string>();
-const upstreamResponseIndex = new Map<string, { sessionId: string; turnId: string }>();
-const fallbackSessionIndex = new Map<string, { sessionId: string; lastSeenAt: number }>();
-
-function indexSessionUpstreamResponses(session: StoredSession): void {
-  for (const turn of session.turns) {
-    if (turn.upstreamResponseId) {
-      upstreamResponseIndex.set(turn.upstreamResponseId, { sessionId: session.id, turnId: turn.id });
-    }
-  }
-}
+let sessionsLoaded = false;
 
 function inspectorDir(): string {
   return join(getConfigDir(), "session-inspector");
@@ -328,27 +317,6 @@ export function normalizeSessionInspectorSettings(
   };
 }
 
-function extractSubagentThreadId(requestMetadata: Record<string, unknown> | undefined): string | undefined {
-  if (!requestMetadata) return undefined;
-  const headers = requestMetadata._headers && typeof requestMetadata._headers === "object" && !Array.isArray(requestMetadata._headers)
-    ? requestMetadata._headers as Record<string, unknown>
-    : null;
-  const threadId = typeof headers?.["thread-id"] === "string" ? headers["thread-id"].trim() : "";
-  if (!threadId) return undefined;
-  const rootCandidates = [
-    typeof headers?.["session_id"] === "string" ? headers["session_id"].trim() : "",
-    typeof headers?.["session-id"] === "string" ? headers["session-id"].trim() : "",
-    typeof requestMetadata.prompt_cache_key === "string" ? requestMetadata.prompt_cache_key.trim() : "",
-  ].filter(Boolean);
-  if (rootCandidates.length === 0) return undefined;
-  if (rootCandidates.includes(threadId)) return undefined;
-  return threadId;
-}
-
-function makeSubagentSessionId(threadId: string): string {
-  return `sub-${createHash("sha256").update(threadId).digest("hex").slice(0, 24)}`;
-}
-
 function repairTurnNumbersAndTree(turns: CapturedTurn[]): boolean {
   if (turns.length === 0) return false;
   let numbersChanged = false;
@@ -371,11 +339,7 @@ function repairTurnNumbersAndTree(turns: CapturedTurn[]): boolean {
   for (let i = 0; i < turns.length; i++) {
     const turn = turns[i]!;
     const prior = turns.slice(0, i);
-    const { tree, divergence } = placeTurnInTree(prior, {
-      blocks: turn.blocks,
-      settingsSnapshot: turn.settingsSnapshot,
-      settingsFingerprint: turn.settingsFingerprint,
-    });
+    const { tree, divergence } = placeTurnInTree(prior, turn);
     if (
       turn.tree.parentTurnId !== tree.parentTurnId
       || turn.tree.branchId !== tree.branchId
@@ -406,11 +370,12 @@ function splitMixedSubagentSessionsOnLoad(): void {
 
   for (const session of [...sessions.values()]) {
     // Only split sessions that aren't already dedicated subagent sessions
-    if (session.subagentThreadId) continue;
+    if (session.subagentThreadId || session.lineageResolved) continue;
     const subagentGroups = new Map<string, CapturedTurn[]>();
     const parentTurns: CapturedTurn[] = [];
     for (const turn of session.turns) {
-      const subTid = extractSubagentThreadId(turn.requestMetadata);
+      const headers = turn.requestMetadata?._headers as Record<string, string> | undefined;
+      const subTid = headers ? inspectorIdentity(new Headers(headers)).child : undefined;
       if (subTid) {
         const list = subagentGroups.get(subTid) ?? [];
         list.push(turn);
@@ -422,7 +387,7 @@ function splitMixedSubagentSessionsOnLoad(): void {
     if (subagentGroups.size === 0) continue;
 
     for (const [subTid, subTurns] of subagentGroups) {
-      const subId = makeSubagentSessionId(subTid);
+      const subId = subagentId(subTid, session.id);
       let subSession = sessions.get(subId);
       if (!subSession) {
         const sorted = [...subTurns].sort((a, b) => a.timestamp - b.timestamp);
@@ -449,7 +414,6 @@ function splitMixedSubagentSessionsOnLoad(): void {
       subSession.title = deriveSessionTitle(subSession.turns, subSession.id);
       subSession.startedAt = subSession.turns[0]?.timestamp ?? subSession.startedAt;
       subSession.lastActivityAt = subSession.turns[subSession.turns.length - 1]?.timestamp ?? subSession.lastActivityAt;
-      indexSessionUpstreamResponses(subSession);
       dirtySessionIds.add(subId);
     }
 
@@ -477,15 +441,14 @@ function splitMixedSubagentSessionsOnLoad(): void {
   }
 }
 
-function loadFromDiskIfNeeded(): void {
+function loadSettingsIfNeeded(): void {
   const currentDir = getConfigDir();
   if (loadedConfigDir === currentDir) return;
   loadedConfigDir = currentDir;
   sessions.clear();
   pendingByRequestId.clear();
   turnSessionIndex.clear();
-  upstreamResponseIndex.clear();
-  fallbackSessionIndex.clear();
+  sessionsLoaded = false;
   cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 
   try {
@@ -497,7 +460,12 @@ function loadFromDiskIfNeeded(): void {
   } catch {
     cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
   }
+}
 
+function loadFromDiskIfNeeded(): void {
+  loadSettingsIfNeeded();
+  if (sessionsLoaded) return;
+  sessionsLoaded = true;
   try {
     const dir = sessionsDir();
     if (existsSync(dir)) {
@@ -514,7 +482,6 @@ function loadFromDiskIfNeeded(): void {
             const repairedThreads = repairSessionThreadContinuations(session.turns);
             const repairedNumbers = repairTurnNumbersAndTree(session.turns);
             sessions.set(session.id, session);
-            indexSessionUpstreamResponses(session);
             if ((repairedThreads || repairedNumbers) && cachedSettings.persistToDisk) {
               persistSession(session);
             }
@@ -538,7 +505,6 @@ function loadFromDiskIfNeeded(): void {
           repairSessionThreadContinuations(session.turns);
           repairTurnNumbersAndTree(session.turns);
           sessions.set(session.id, session);
-          indexSessionUpstreamResponses(session);
           if (cachedSettings.persistToDisk) {
             persistSession(session);
             if (existsSync(sessionGzPath(session.id))) {
@@ -562,12 +528,12 @@ export function isSessionInspectorEnvForced(): boolean {
 }
 
 export function isSessionInspectorEnabled(): boolean {
-  loadFromDiskIfNeeded();
+  loadSettingsIfNeeded();
   return isSessionInspectorEnvForced() || cachedSettings.enabled;
 }
 
 export function getSessionInspectorSettings(): SessionInspectorSettings {
-  loadFromDiskIfNeeded();
+  loadSettingsIfNeeded();
   return { ...cachedSettings };
 }
 
@@ -612,6 +578,13 @@ export function getSessionInspectorSettingsState(): SessionInspectorSettingsStat
 export function updateSessionInspectorSettings(patch: Partial<SessionInspectorSettings>): SessionInspectorSettingsState {
   loadFromDiskIfNeeded();
   cachedSettings = normalizeSessionInspectorSettings(patch, cachedSettings);
+  if (!cachedSettings.enabled && !isSessionInspectorEnvForced()) {
+    for (const { sessionId, turnId } of pendingByRequestId.values()) {
+      const turn = sessions.get(sessionId)?.turns.find(t => t.id === turnId);
+      if (turn) turn.inFlight = false;
+    }
+    pendingByRequestId.clear();
+  }
   try {
     ensureDirs();
     atomicWriteJson(settingsPath(), cachedSettings);
@@ -645,13 +618,37 @@ function persistSession(session: StoredSession): void {
   }
 }
 
+function forgetTurn(turn: CapturedTurn): void {
+  pendingByRequestId.delete(turn.id);
+  turnSessionIndex.delete(turn.id);
+}
+
+function discardSession(session: StoredSession): void {
+  for (const turn of session.turns) forgetTurn(turn);
+  sessions.delete(session.id);
+  removeSessionDiskFile(session.id);
+}
+
+function trimTurns(session: StoredSession, keep: number): void {
+  const dropped = session.turns.splice(0, session.turns.length - keep);
+  const removed = new Set(dropped.map(t => t.id));
+  for (const turn of dropped) forgetTurn(turn);
+  for (const turn of session.turns) {
+    if (turn.tree.parentTurnId && removed.has(turn.tree.parentTurnId)) {
+      const root = placeTurnInTree([], turn);
+      turn.tree = root.tree;
+      turn.divergence = root.divergence;
+    }
+  }
+}
+
 function enforceRetention(): void {
   const ordered = [...sessions.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   // Tier 1: enforce maxTurnsPerSession and keep rawBodyJson only on the latest few turns.
   for (const session of ordered) {
     let dirty = false;
     if (session.turns.length > cachedSettings.maxTurnsPerSession) {
-      session.turns = session.turns.slice(-cachedSettings.maxTurnsPerSession);
+      trimTurns(session, cachedSettings.maxTurnsPerSession);
       dirty = true;
     }
     if (trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION)) {
@@ -668,8 +665,7 @@ function enforceRetention(): void {
     }
     const [evicted] = ordered.splice(evictIdx, 1);
     if (!evicted) break;
-    sessions.delete(evicted.id);
-    removeSessionDiskFile(evicted.id);
+    discardSession(evicted);
   }
 
   // Tier 3: enforce maxDiskMb progressively — compact rawBodyJson and trim oversized sessions
@@ -696,7 +692,7 @@ function enforceRetention(): void {
         const session = ordered[i]!;
         if (session.turns.length <= DISK_PRESSURE_MIN_TURNS_PER_SESSION) continue;
         const keep = Math.max(DISK_PRESSURE_MIN_TURNS_PER_SESSION, Math.floor(session.turns.length / 2));
-        session.turns = session.turns.slice(-keep);
+        trimTurns(session, keep);
         const before = measureSessionDiskBytes(session.id);
         persistSession(session);
         const after = measureSessionDiskBytes(session.id);
@@ -713,8 +709,7 @@ function enforceRetention(): void {
       const [evicted] = ordered.splice(evictIdx, 1);
       if (!evicted) break;
       const size = measureSessionDiskBytes(evicted.id);
-      sessions.delete(evicted.id);
-      removeSessionDiskFile(evicted.id);
+      discardSession(evicted);
       totalBytes = Math.max(0, totalBytes - size);
     }
   }
@@ -837,127 +832,27 @@ function summarizeSession(session: StoredSession, now = Date.now()): SessionSumm
   };
 }
 
-function resolveSessionId(input: {
-  conversationId?: string;
-  subagentThreadId?: string;
-  previousResponseId?: string;
-  client?: string;
-  provider?: string;
-  blocks: CapturedTurn["blocks"];
-  now: number;
-}): string {
-  if (input.subagentThreadId) {
-    return makeSubagentSessionId(input.subagentThreadId);
-  }
-  if (input.conversationId && input.conversationId.trim()) {
-    return input.conversationId.trim().slice(0, 64);
-  }
-  if (input.previousResponseId) {
-    const linked = upstreamResponseIndex.get(input.previousResponseId);
-    if (linked && sessions.has(linked.sessionId)) return linked.sessionId;
-  }
-  // Fallback grouping for headerless clients: group by client + provider + non-volatile system/first-user fingerprint within 30m.
-  const firstSys = input.blocks.find(b => (b.section === "system" || b.section === "instructions") && !b.volatileHeader);
-  const firstUser = input.blocks.find(b => b.kind === "user");
-  const fp = createHash("sha256")
-    .update(JSON.stringify([input.client ?? "unknown", input.provider ?? "", firstSys?.contentHash ?? "", firstUser?.contentHash ?? ""]))
-    .digest("hex")
-    .slice(0, 20);
-  const existing = fallbackSessionIndex.get(fp);
-  if (existing && input.now - existing.lastSeenAt <= FALLBACK_SESSION_WINDOW_MS) {
-    existing.lastSeenAt = input.now;
-    return existing.sessionId;
-  }
-  const sessionId = `anon-${fp}`;
-  fallbackSessionIndex.set(fp, { sessionId, lastSeenAt: input.now });
-  // Bound fallback index
-  if (fallbackSessionIndex.size > 256) {
-    const oldest = fallbackSessionIndex.keys().next().value;
-    if (oldest) fallbackSessionIndex.delete(oldest);
-  }
-  return sessionId;
-}
-
-function resolveReconstructedPayload(
-  parsed: ParsedPromptPayload,
-  priorTurns: readonly CapturedTurn[],
-): {
-  blocks: PromptBlock[];
-  totalEstimatedTokens: number;
-  breakpointBlockIndices: number[];
-  continuation?: TurnContinuationMetadata;
-} {
-  if (priorTurns.length === 0) {
-    return {
-      blocks: parsed.blocks,
-      totalEstimatedTokens: parsed.totalEstimatedTokens,
-      breakpointBlockIndices: parsed.breakpointBlockIndices,
-    };
-  }
-
-  const hint = parsed.continuationHint;
-  if (hint?.threadCreate) {
-    return {
-      blocks: parsed.blocks,
-      totalEstimatedTokens: parsed.totalEstimatedTokens,
-      breakpointBlockIndices: parsed.breakpointBlockIndices,
-    };
-  }
-
-  let mode: TurnContinuationMetadata["mode"] | null = null;
-  let prevId: string | undefined;
-
-  if (hint && !hint.threadCreate) {
-    mode = hint.mode;
-    prevId = hint.previousResponseId;
-  } else if (isInferredAnthropicDeltaTurn({
-    wireFormat: parsed.wireFormat,
-    blocks: parsed.blocks,
-    requestMetadata: parsed.requestMetadata,
-    parentTurn: priorTurns[priorTurns.length - 1],
-  })) {
-    mode = "inferred-delta";
-  }
-
-  if (!mode) {
-    return {
-      blocks: parsed.blocks,
-      totalEstimatedTokens: parsed.totalEstimatedTokens,
-      breakpointBlockIndices: parsed.breakpointBlockIndices,
-    };
-  }
-
-  const linkedParent = prevId
-    ? priorTurns.find(t => t.upstreamResponseId === prevId)
-    : undefined;
-  const parentTurn = linkedParent ?? priorTurns[priorTurns.length - 1]!;
-  return reconstructThreadContinuation({
-    parentTurn,
-    deltaBlocks: parsed.blocks,
-    wireFormat: parsed.wireFormat,
-    mode,
-    previousResponseId: prevId,
-  });
-}
-
 function sanitizeEndpointPath(url: string | undefined): string | undefined {
   if (!url) return undefined;
   try {
     const parsed = new URL(url);
     return `${parsed.host}${parsed.pathname}`;
   } catch {
-    return url.slice(0, 120);
+    return undefined;
   }
 }
 
 function serializeBoundedRawBody(rawBody: unknown, redact: boolean): { json?: string; truncated?: boolean } {
   try {
-    let text = typeof rawBody === "string" ? rawBody : JSON.stringify(rawBody, null, 2);
+    const text = JSON.stringify(rawBody, (key, value: unknown) => {
+      if (redact && SENSITIVE_KEY_PATTERN.test(key)) return REDACTED_SECRET;
+      if (typeof value !== "string") return value;
+      if (value.length > 512 && (value.startsWith("data:") || ["data", "encrypted_content", "signature"].includes(key))) {
+        return "[" + (key || "media") + ": " + value.length + " chars]";
+      }
+      return redact ? redactSecretString(value) : value;
+    }, 2);
     if (!text) return {};
-    // Strip base64 blobs from raw dump to avoid multi-MB bloat
-    text = text.replace(/("data"\s*:\s*")([A-Za-z0-9+/=]{1024,})(")/g, (_, pre: string, val: string, post: string) =>
-      `${pre}[base64: ${val.length} chars]${post}`);
-    if (redact) text = redactSecretString(text);
     if (text.length > MAX_RAW_BODY_JSON_CHARS) {
       return {
         json: `${text.slice(0, MAX_RAW_BODY_JSON_CHARS)}\n… [truncated ${text.length - MAX_RAW_BODY_JSON_CHARS} chars]`,
@@ -981,6 +876,8 @@ export interface CaptureTurnInput {
   payloadSource: "outbound" | "inbound-fallback";
   endpointUrl?: string;
   headers?: HeadersInit;
+  ingress?: InspectorIdentity;
+  replayedResponseId?: string;
   body: unknown;
 }
 
@@ -990,8 +887,9 @@ export interface CaptureTurnInput {
  * so the inspector always shows the exact wire payload delivered to the model.
  */
 export function captureSessionTurn(input: CaptureTurnInput): void {
-  if (!isSessionInspectorEnabled()) return;
+  if (!isSessionInspectorEnabled() || isBodyNonPersistable(input.body)) return;
   try {
+    loadFromDiskIfNeeded();
     const now = Date.now();
     let parsedObj: unknown = input.body;
     if (typeof input.body === "string") {
@@ -1006,97 +904,57 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
     const rawSerialized = serializeBoundedRawBody(parsedObj, cachedSettings.redactSecrets);
     const existingPending = pendingByRequestId.get(input.requestId);
 
-    // If this requestId already captured a turn (e.g. inbound-fallback followed by outbound,
-    // or a failover retry), update that same turn in place rather than duplicating nodes!
-    if (existingPending) {
-      const existingSession = sessions.get(existingPending.sessionId);
-      const existingTurnIdx = existingSession?.turns.findIndex(t => t.id === existingPending.turnId) ?? -1;
-      if (existingSession && existingTurnIdx >= 0) {
-        const priorTurns = existingSession.turns.slice(0, existingTurnIdx);
-        const existingTurn = existingSession.turns[existingTurnIdx]!;
-        const effective = resolveReconstructedPayload(parsed, priorTurns);
-        const { tree, divergence } = placeTurnInTree(priorTurns, {
-          blocks: effective.blocks,
-          settingsSnapshot: parsed.settingsSnapshot,
-          settingsFingerprint: parsed.settingsFingerprint,
-        });
-        const updatedTurn: CapturedTurn = {
-          ...existingTurn,
-          provider: input.provider || existingTurn.provider,
-          model: input.model || existingTurn.model,
-          ...(parsed.wireModel ? { wireModel: parsed.wireModel } : {}),
-          ...(input.client ? { client: input.client } : {}),
-          ...(input.inboundProtocol ? { inboundProtocol: input.inboundProtocol } : {}),
-          wireFormat: parsed.wireFormat,
-          payloadSource: input.payloadSource,
-          ...(input.endpointUrl ? { endpointPath: sanitizeEndpointPath(input.endpointUrl) } : {}),
-          requestMetadata: parsed.requestMetadata,
-          settingsSnapshot: parsed.settingsSnapshot,
-          settingsFingerprint: parsed.settingsFingerprint,
-          blocks: effective.blocks,
-          totalEstimatedTokens: effective.totalEstimatedTokens,
-          ...(effective.continuation ? { continuation: effective.continuation } : {}),
-          divergence,
-          cacheCutoff: computeCacheCutoff({
-            blocks: effective.blocks,
-            totalEstimatedTokens: effective.totalEstimatedTokens,
-            usage: existingTurn.usage,
-            automaticCacheControl: parsed.automaticCacheControl,
-            breakpointBlockIndices: effective.breakpointBlockIndices,
-          }),
-          tree,
-          ...(rawSerialized.json ? { rawBodyJson: rawSerialized.json } : {}),
-          ...(rawSerialized.truncated ? { rawBodyTruncated: true } : {}),
-        };
-        existingSession.turns[existingTurnIdx] = updatedTurn;
-        existingSession.lastActivityAt = now;
-        existingSession.title = deriveSessionTitle(existingSession.turns, existingSession.id);
-        persistSession(existingSession);
-        return;
-      }
-    }
+    const previous = existingPending && sessions.get(existingPending.sessionId);
+    const oldIndex = previous?.turns.findIndex(t => t.id === input.requestId) ?? -1;
+    const old = previous?.turns[oldIndex];
+    if (old?.payloadSource === "outbound" && input.payloadSource === "inbound-fallback") return;
 
-    const subagentThreadId = extractSubagentThreadId(parsed.requestMetadata);
-    const baseConversationId = input.conversationId?.trim().slice(0, 64) || undefined;
-    const sessionId = resolveSessionId({
-      conversationId: baseConversationId,
-      subagentThreadId,
-      previousResponseId: parsed.continuationHint?.previousResponseId,
-      client: input.client,
-      provider: input.provider,
-      blocks: parsed.blocks,
-      now,
-    });
+    const identity = input.ingress ?? inspectorIdentity(new Headers(input.headers));
+    const conversation = input.conversationId === identity.promotedConversationId
+      ? undefined : input.conversationId?.trim().slice(0, 64) || undefined;
+    const serverConversation = parsed.requestMetadata.conversationDigest;
+    const rootId = conversation ?? identity.root
+      ?? (typeof serverConversation === "string" ? "conv-" + serverConversation : undefined);
+    const context = { ...parsed, provider: input.provider, client: input.client };
+    const evidence = linkEvidence(context);
+    // Local Responses replay can remove previous_response_id or change protocols.
+    // Preserve the causal link without adding history to a complete wire payload.
+    const replayId = !parsed.continuationHint ? input.replayedResponseId : undefined;
+    if (replayId) evidence.previousResponseId = replayId;
+    const agent = resolveAgent(sessions, identity, rootId);
+    const sessionId = agent?.id ?? (previous?.subagentThreadId ? previous.id : undefined)
+      ?? (identity.ownThread ? rootId : undefined)
+      ?? linkedSession(sessions, evidence, now, rootId) ?? rootId
+      ?? previous?.id ?? anonymousSessionId(sessions.values(), parsed.blocks, evidence, now);
 
     let session = sessions.get(sessionId);
     if (!session) {
       session = {
         id: sessionId,
-        ...(!subagentThreadId && baseConversationId ? { conversationId: baseConversationId } : {}),
-        ...(subagentThreadId && baseConversationId ? { parentSessionId: baseConversationId } : {}),
-        ...(subagentThreadId ? { subagentThreadId } : {}),
-        title: `Session ${sessionId.slice(0, 8)}`,
+        ...(agent ?? (rootId ? { conversationId: rootId } : {})),
+        lineageResolved: true,
+        title: "",
         ...(input.client ? { client: input.client } : {}),
-        startedAt: now,
+        startedAt: old?.timestamp ?? now,
         lastActivityAt: now,
         turns: [],
       };
-      sessions.set(sessionId, session);
     }
 
-    const effective = resolveReconstructedPayload(parsed, session.turns);
-    const { tree, divergence } = placeTurnInTree(session.turns, {
-      blocks: effective.blocks,
-      settingsSnapshot: parsed.settingsSnapshot,
-      settingsFingerprint: parsed.settingsFingerprint,
+    const replacing = previous === session && old !== undefined;
+    const prior = replacing ? session.turns.slice(0, oldIndex) : session.turns;
+    const replayParentTurnId = replayId ? uniqueParent(prior, evidence)?.id : undefined;
+    const reconstructed = replayId ? undefined : resolveTurnContext(context, prior);
+    const effective = reconstructed ?? parsed;
+    const continuation = reconstructed?.continuation;
+    const { tree, divergence } = placeTurnInTree(prior, {
+      blocks: effective.blocks, continuation, replayParentTurnId,
+      settingsSnapshot: parsed.settingsSnapshot, settingsFingerprint: parsed.settingsFingerprint,
     });
-
-    const prevMaxTurnNumber = session.turns.reduce((m, t) => Math.max(m, t.turnNumber), 0);
-    const turnNumber = prevMaxTurnNumber + 1;
     const turn: CapturedTurn = {
       id: input.requestId,
-      turnNumber,
-      timestamp: now,
+      turnNumber: replacing ? old.turnNumber : (session.turns.at(-1)?.turnNumber ?? 0) + 1,
+      timestamp: old?.timestamp ?? now,
       inFlight: true,
       provider: input.provider,
       model: input.model,
@@ -1111,7 +969,8 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       settingsFingerprint: parsed.settingsFingerprint,
       blocks: effective.blocks,
       totalEstimatedTokens: effective.totalEstimatedTokens,
-      ...(effective.continuation ? { continuation: effective.continuation } : {}),
+      ...(continuation ? { continuation } : {}),
+      ...(replayParentTurnId ? { replayParentTurnId } : {}),
       divergence,
       cacheCutoff: computeCacheCutoff({
         blocks: effective.blocks,
@@ -1124,7 +983,25 @@ export function captureSessionTurn(input: CaptureTurnInput): void {
       ...(rawSerialized.truncated ? { rawBodyTruncated: true } : {}),
     };
 
-    session.turns.push(turn);
+    if (replacing) {
+      session.turns[oldIndex] = turn;
+      if (oldIndex + 1 < session.turns.length) repairTurnNumbersAndTree(session.turns);
+    } else {
+      if (old && previous) {
+        previous.turns.splice(oldIndex, 1);
+        if (!previous.turns.length) {
+          discardSession(previous);
+        } else {
+          previous.title = deriveSessionTitle(previous.turns, previous.id);
+          previous.startedAt = previous.turns[0]!.timestamp;
+          previous.lastActivityAt = Math.max(...previous.turns.map(t => t.completedAt ?? t.timestamp));
+          repairTurnNumbersAndTree(previous.turns);
+          persistSession(previous);
+        }
+      }
+      session.turns.push(turn);
+      sessions.set(sessionId, session);
+    }
     trimSessionRawBodies(session, MAX_RAW_BODY_TURNS_PER_SESSION);
     session.lastActivityAt = now;
     if (input.client && !session.client) session.client = input.client;
@@ -1178,7 +1055,10 @@ export function finalizeSessionTurn(input: FinalizeTurnInput): void {
     turn.status = input.status;
     turn.durationMs = input.durationMs;
     if (input.firstOutputMs !== undefined) turn.firstOutputMs = input.firstOutputMs;
-    if (input.provider) turn.provider = input.provider;
+    if (input.provider && input.provider !== turn.provider) {
+      turn.wireProvider = turn.provider;
+      turn.provider = input.provider;
+    }
     if (input.model) turn.model = input.model;
     if (input.client) {
       turn.client = input.client;
@@ -1202,7 +1082,7 @@ export function finalizeSessionTurn(input: FinalizeTurnInput): void {
 }
 
 export function shouldRedactSessionInspectorSecrets(): boolean {
-  loadFromDiskIfNeeded();
+  loadSettingsIfNeeded();
   return cachedSettings.redactSecrets;
 }
 
@@ -1232,14 +1112,14 @@ export function attachSessionTurnResponse(
     if (responseBlocks.length > 0) turn.responseBlocks = responseBlocks;
     if (upstreamResponseId) {
       turn.upstreamResponseId = upstreamResponseId;
-      upstreamResponseIndex.set(upstreamResponseId, { sessionId, turnId });
-      if (upstreamResponseIndex.size > 2048) {
-        const oldestKey = upstreamResponseIndex.keys().next().value;
-        if (oldestKey) upstreamResponseIndex.delete(oldestKey);
-      }
+    }
+    // Parallel streams may finish after the next request arrived.
+    if (session.turns.at(-1) !== turn && repairSessionThreadContinuations(session.turns, turn.id)) {
+      repairTurnNumbersAndTree(session.turns);
     }
     session.lastActivityAt = Math.max(session.lastActivityAt, Date.now());
     persistSession(session);
+    if (cachedSettings.persistToDisk) enforceRetention();
   } catch {
     /* response capture diagnostics must never affect request handling */
   }
@@ -1255,6 +1135,8 @@ export function listCapturedSessions(options?: { query?: string; activeOnly?: bo
     list = list.filter(s =>
       s.title.toLowerCase().includes(q)
       || s.id.toLowerCase().includes(q)
+      || s.subagentThreadId?.toLowerCase().includes(q)
+      || s.parentSessionId?.toLowerCase().includes(q)
       || (s.client?.toLowerCase().includes(q) ?? false)
       || s.models.some(m => m.toLowerCase().includes(q))
       || s.providers.some(p => p.toLowerCase().includes(q)));
@@ -1298,9 +1180,10 @@ export function getCapturedSessionTurn(sessionId: string, turnId: string): Captu
 
 export function deleteCapturedSession(sessionId: string): boolean {
   loadFromDiskIfNeeded();
-  const existed = sessions.delete(sessionId);
-  removeSessionDiskFile(sessionId);
-  return existed;
+  const session = sessions.get(sessionId);
+  if (!session) return false;
+  discardSession(session);
+  return true;
 }
 
 export function clearCapturedSessions(): number {
@@ -1312,8 +1195,6 @@ export function clearCapturedSessions(): number {
   sessions.clear();
   pendingByRequestId.clear();
   turnSessionIndex.clear();
-  upstreamResponseIndex.clear();
-  fallbackSessionIndex.clear();
   return count;
 }
 
@@ -1323,7 +1204,6 @@ export function resetSessionInspectorForTests(): void {
   sessions.clear();
   pendingByRequestId.clear();
   turnSessionIndex.clear();
-  upstreamResponseIndex.clear();
-  fallbackSessionIndex.clear();
+  sessionsLoaded = false;
   cachedSettings = { ...DEFAULT_SESSION_INSPECTOR_SETTINGS };
 }

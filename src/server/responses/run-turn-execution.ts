@@ -163,11 +163,13 @@ export async function executeResponsesRunTurn(
     responseStateOptions,
   } = requestState;
   recordSessionInspectorPayload(logCtx, {
+    replayedResponseId: parsed._previousResponseInputExpanded ? parsed.previousResponseId : undefined,
     body: parsed._rawBody,
     headers: requestState.selectedForwardHeaders,
     provider: route.providerName,
     model: parsed.modelId,
-    wireFormatHint: String(inboundWire) === "messages" ? "anthropic" : "openai-responses",
+    // Bridges can already have converted Chat or Messages to Responses at this point.
+    wireFormatHint: inboundWire === "responses" ? "openai-responses" : undefined,
     payloadSource: "inbound-fallback",
   });
   const {
