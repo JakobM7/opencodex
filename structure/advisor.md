@@ -521,11 +521,12 @@ translated exchange after attaching the synthetic `advisor` tool — excluding r
 image/video paths without an allowed external advisor tool, and skipping duplicate synthetic
 attachment on both normal and web-search paths only when `advisorPlan.hasExternalMcpTool` is true
 for the effective `tool_choice`).
-The notice stays byte-identical while history grows, including after tool errors and long loops. The
-repair reminder is conditional policy in that block and in the synthetic tool description, rather
-than a moving history message. Anthropic renders the name using its actual tool catalog mapping.
-Caller-owned policy and tool pairs stay in place. When the synthetic tool becomes unavailable,
-continuations remove runtime notices while preserving those needed for signed or redacted thinking replay.
+The notice stays byte-identical as history grows. The system block and synthetic tool description
+include the repair reminder. Anthropic uses the catalog's actual tool name. Removing an unavailable
+tool preserves caller policy, tool pairs and notices bound to signed or redacted thinking replay.
+With Code Mode, the notice explains direct calls. Two advisor lookups inside `exec` suspend new notices
+until the next real user turn. Preflight messages do not reset this count. The bounded source scan
+skips literals and unrelated member paths, limits template depth and regex steps, and never runs code.
 `src/advisor/state.ts` keeps in-flight preflight ledger claims alive for the full duration of an
 active consultation (`isAlive` liveness predicate settled in `finally`) while retaining
 `ADVISOR_INFLIGHT_TTL_MS` for untracked/abandoned claims.

@@ -1,9 +1,7 @@
 {
   "version": 2,
   "sizeBudgetLines": 600,
-  "generatedPaths": [
-    "gui/dist"
-  ],
+  "generatedPaths": ["gui/dist"],
   "absentPaths": [
     {
       "path": "docs/",
@@ -1165,6 +1163,8 @@
       "scope": "Cross-vendor Chat Completions behavior: reasoning, tool results, structured output, parallel tools.",
       "documents": [
         "src/adapters/",
+        "src/adapters/openai-chat/messages.ts",
+        "src/adapters/openai-chat/qwen-code-mode.ts",
         "src/chat/",
         "src/responses/"
       ]
@@ -1278,11 +1278,7 @@
       "tier": 5,
       "title": "Provider Completion Diagnostic",
       "scope": "Explicit single-model completion test: consent, applicability gate, send-time authority fingerprint, bounded streaming and metadata comparison.",
-      "documents": [
-        "gui/",
-        "src/cli/",
-        "src/server/"
-      ]
+      "documents": ["gui/", "src/cli/", "src/server/"]
     },
     { "path": "session-inspector.md", "tier": 5, "title": "Session Inspector",
       "scope": "Opt-in local session prompt/context capture, wire-order parsing, cache breakpoint and prefix divergence analysis, and the Sessions dashboard tab.",
