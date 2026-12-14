@@ -12,6 +12,8 @@ Enabling capture from the dashboard (`PUT /api/session-inspector/settings`) or s
 - Captured sessions live in memory and (when `persistToDisk` is enabled) under `OPENCODEX_HOME/session-inspector/sessions/<sessionId>.json.gz` (`0o600`), stored as content-deduplicated gzipped envelopes (with automatic on-load migration from legacy uncompressed `.json` files) and bounded progressively by `maxSessions`, `maxTurnsPerSession`, and `maxDiskMb`.
 - When `redactSecrets` is enabled (default), known secret/token patterns are redacted and authentication headers are excluded; large base64 media payloads are summarized rather than stored verbatim.
 
+If a single compressed session exceeds the disk budget, the store drops raw copies and older turns first. A newest turn too large to fit remains available in memory only. Logs links use the unique stored conversation ID from matching rows. The search string stays out of the session URL.
+
 ## Module ownership
 
 - `src/session-inspector/types.ts` — Shared DTOs for wire-ordered prompt blocks, cache cutoffs, prefix divergence, tree placement, and settings.

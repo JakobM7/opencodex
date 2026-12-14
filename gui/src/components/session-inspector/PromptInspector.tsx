@@ -477,7 +477,7 @@ export function PromptInspector({
                 <div><span className="si-meta-k">{t("sessions.metaStatus")}</span> <code className="si-meta-v">{turn.status}</code></div>
               )}
               {turn.firstOutputMs !== undefined && (
-                <div><span className="si-meta-k">{t("sessions.metaTtft")}</span> <code className="si-meta-v">{turn.firstOutputMs}ms</code></div>
+                <div><span className="si-meta-k">{t("logs.detail.ttft")}</span> <code className="si-meta-v">{turn.firstOutputMs}ms</code></div>
               )}
               {metaKeys.map(k => (
                 <div key={k} className="truncate">

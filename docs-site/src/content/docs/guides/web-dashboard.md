@@ -274,7 +274,8 @@ not establish that a provider missed its cache.
 Captured material may include private messages and tool output. Redaction covers known
 patterns only. Disk persistence stores compressed, unencrypted files under
 `OPENCODEX_HOME/session-inspector/sessions`. Turning off capture stops new recordings.
-Use the delete or clear controls to remove previous captures.
+Use the delete or clear controls to remove previous captures. If the newest request and its
+response exceed the disk limit even after compression, they stay in memory only.
 
 ### Filtering request logs
 

@@ -153,9 +153,8 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
   try { chmodSync(filePath, 0o600); } catch { /* best-effort */ }
 }
 
-function atomicWriteGzipJson(filePath: string, payload: unknown): void {
+function atomicWriteGzipJson(filePath: string, compressed: Uint8Array): void {
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const compressed = Bun.gzipSync(Buffer.from(JSON.stringify(payload), "utf8"));
   writeFileSync(tmpPath, compressed, { mode: 0o600 });
   try { chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
   renameSync(tmpPath, filePath);
@@ -608,7 +607,22 @@ function persistSession(session: StoredSession): void {
   try {
     ensureDirs();
     const gzPath = sessionGzPath(session.id);
-    atomicWriteGzipJson(gzPath, serializeSessionV2(session));
+    const maxBytes = cachedSettings.maxDiskMb * 1024 * 1024;
+    // A single large capture must not evict every other session, nor can the
+    // last remaining session be allowed to exceed the budget on its own.
+    for (;;) {
+      const compressed = Bun.gzipSync(Buffer.from(JSON.stringify(serializeSessionV2(session)), "utf8"));
+      if (compressed.byteLength <= maxBytes) {
+        atomicWriteGzipJson(gzPath, compressed);
+        break;
+      }
+      if (trimSessionRawBodies(session, 0)) continue;
+      if (session.turns.length <= 1) {
+        removeSessionDiskFile(session.id);
+        return; // The newest turn remains available in memory.
+      }
+      trimTurns(session, Math.ceil(session.turns.length / 2));
+    }
     const legacyPath = legacySessionJsonPath(session.id);
     if (existsSync(legacyPath)) {
       try { unlinkSync(legacyPath); } catch { /* ignore */ }
@@ -678,8 +692,9 @@ function enforceRetention(): void {
     if (totalBytes > maxBytes) {
       for (let i = ordered.length - 1; i >= 0 && totalBytes > maxBytes; i--) {
         const session = ordered[i]!;
-        if (!trimSessionRawBodies(session, 0)) continue;
         const before = measureSessionDiskBytes(session.id);
+        // Recheck a file written under a larger previous limit even without raw bodies.
+        if (!trimSessionRawBodies(session, 0) && before <= maxBytes) continue;
         persistSession(session);
         const after = measureSessionDiskBytes(session.id);
         totalBytes = Math.max(0, totalBytes - Math.max(0, before - after));
@@ -1076,6 +1091,7 @@ export function finalizeSessionTurn(input: FinalizeTurnInput): void {
     }
     session.lastActivityAt = now;
     persistSession(session);
+    if (cachedSettings.persistToDisk) enforceRetention();
   } catch {
     /* capture diagnostics must never affect request handling */
   }

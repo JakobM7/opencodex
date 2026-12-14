@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1228,6 +1229,23 @@ describe("Session Inspector lineage", () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0]?.text).toContain("file");
     expect(blocks[0]?.text).toContain("after-gap");
+  });
+
+  test("keeps a single oversized response in memory without exceeding the disk limit", () => {
+    updateSessionInspectorSettings({ maxDiskMb: 4 });
+    captureSessionTurn({ ...base, requestId: "large", conversationId: "large", body: { input: "large" } });
+    const blocks = parseResponseJsonToBlocks({ output: Array.from({ length: 32 }, () => ({
+      type: "message", content: [{ type: "output_text", text: randomBytes(140_000).toString("base64") }],
+    })) }, "openai-responses", false);
+    attachSessionTurnResponse("large", blocks);
+    expect(getCapturedSessionDetail("large")?.selectedTurn?.responseBlocks).toHaveLength(32);
+    expect(getSessionInspectorSettingsState().storageBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    // A lower budget must also apply to already compacted sessions without raw bodies.
+    updateSessionInspectorSettings({ maxDiskMb: 8 });
+    finalizeSessionTurn({ requestId: "large", status: 200, durationMs: 1 });
+    expect(getSessionInspectorSettingsState().storageBytes).toBeGreaterThan(4 * 1024 * 1024);
+    expect(updateSessionInspectorSettings({ maxDiskMb: 4 }).storageBytes).toBe(0);
+    expect(getCapturedSessionDetail("large")?.selectedTurn?.responseBlocks).toHaveLength(32);
   });
 
   test("settings stop unfinished captures, and redaction keeps raw JSON parseable", () => {

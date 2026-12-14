@@ -701,6 +701,10 @@ export default function Logs({ apiBase }: { apiBase: string }) {
   const activeFilters = hasActiveLogFilters(filters);
   const filteredLogs = useMemo(() => filterLogs(logs, filters, filterClockNow), [logs, filters, filterClockNow]);
   const conversationTotals = conversationQuery ? summarizeFilteredLogs(filteredLogs) : null;
+  // A pasted thread link or metadata string can match multiple digests. Only navigate
+  // to a unique stored id, and never put the raw search text into the URL.
+  const firstId = conversationQuery ? filteredLogs[0]?.conversationId : undefined;
+  const inspectorId = firstId && filteredLogs.every(log => log.conversationId === firstId) ? firstId : undefined;
   const failedInView = useMemo(
     () => filteredLogs.reduce((count, log) => count + (classifyRequestOutcome(log) === "failed" ? 1 : 0), 0),
     [filteredLogs],
@@ -813,7 +817,8 @@ export default function Logs({ apiBase }: { apiBase: string }) {
             filteredCount={filteredLogs.length}
             totalCount={logs.length}
             t={t}
-            onFilterChange={setFilters}
+            onFilterChange={next => setFilters(prev => next.conversationId === prev.conversationId
+              ? next : { ...next, conversationQueryHash: undefined })}
             onResetFilters={() => setFilters(DEFAULT_LOG_FILTER_STATE)}
             trailing={(
               <ColumnsMenu
@@ -852,12 +857,12 @@ export default function Logs({ apiBase }: { apiBase: string }) {
                         : ""}
                     </span>
                   </span>
-                  {conversationQuery && (
+                  {inspectorId && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm shrink-0"
                       onClick={() => {
-                        window.location.hash = `#sessions?session=${encodeURIComponent(conversationQuery)}`;
+                        window.location.hash = `#sessions?session=${encodeURIComponent(inspectorId)}`;
                       }}
                     >
                       {t("logs.detail.openInSessionInspector")}
@@ -1094,7 +1099,7 @@ export default function Logs({ apiBase }: { apiBase: string }) {
           t={t}
           onClose={() => setDetail(null)}
           onFilterConversation={id => {
-            setFilters(prev => ({ ...prev, conversationId: id }));
+            setFilters(prev => ({ ...prev, conversationId: id, conversationQueryHash: undefined }));
             setDetail(null);
           }}
           onOpenInSessionInspector={id => {

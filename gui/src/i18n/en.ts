@@ -5018,7 +5018,6 @@ export const en = {
   "sessions.durationSec": "{value}s",
   "sessions.metaEndpoint": "Endpoint",
   "sessions.metaStatus": "Status",
-  "sessions.metaTtft": "TTFT",
   "sessions.ageNow": "now",
   "sessions.ageSec": "{value}s",
   "sessions.ageMin": "{value}m",
