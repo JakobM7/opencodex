@@ -1,6 +1,8 @@
-import { isCodexDaybreakAlias, prepareCodexDaybreakWire } from "./codex-daybreak-wire";
+import { CodexDaybreakGrantError } from "../../codex/daybreak-model-choice";
+import { applyJevQuotaPacing } from "./jev-quota-pacing-apply";
+import { blueAccountSelection, prepareCodexDaybreakWire, prepareDaybreakSelection } from "./codex-daybreak-wire";
 import { reconcileMainCodexAccountRuntimeState } from "../../codex/account-lifecycle";
-import { acpResumeOwner, selectResponseReplayOwner } from "./replay-owner";
+import { acpResumeOwner, httpAcpResumeOwner, selectResponseReplayOwner } from "./replay-owner";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
 import { attributePhysicalAttempt } from "../request-log-failure-attribution";
 import { failLinkTurnExpansion, markLinkTurnMissing, observeLinkTurnExpansion } from "../link-turn";
@@ -15,11 +17,7 @@ import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-nat
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation, routeEvidence } from "./request-prepare-direct-lane";
 import { capturePolicyRequestRoute, assertPolicyNormalizedRoute, recordPolicyPreparedDestination, policyCandidateRefusalResponse, markPolicyCandidateRefusal, MandatoryToolChoiceUnavailableError, mandatoryToolChoiceUnavailableResponse } from "./policy-request-scope";
-import {
-  agentTaskRecoveryConfig,
-  restoreCachedEncryptedAgentTasks,
-  recoverEncryptedAgentTaskWithResult,
-} from "./agent-task-recovery";
+import { agentTaskRecoveryConfig, restoreCachedEncryptedAgentTasks, recoverEncryptedAgentTaskWithResult } from "./agent-task-recovery";
 import { admitParsedJsonRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes, takeParsedRequestBody } from "../request-decompress";
 import {
   clientCancelledResponse,
@@ -546,7 +544,9 @@ export async function prepareResponsesRequest(
     if (options.directRequest) parsed = options.directRequest.decode(parsed);
     parsed._nativeReasoningRetention = resolveNativeReasoningRetention(config);
     parsed._admissionPrincipalId = replayPrincipal;
-    parsed._acpResumeOwner = acpResumeOwner(replayPrincipal, inboundOwnThreadId, options.acpResumeConnection, config);
+    parsed._acpResumeOwner = options.inboundTransport === "websocket"
+      ? acpResumeOwner(replayPrincipal, inboundOwnThreadId, options.acpResumeConnection, config)
+      : httpAcpResumeOwner(replayPrincipal, inboundOwnThreadId, config, originalBody);
     // Capture before route rewrites or hosted sidecars can add tools; replayed catalogs are history.
     // Direct decoders already own current function names (including legacy Chat functions).
     // Project only those names; bridging the conversation would retain its reasoning twice.
@@ -1786,6 +1786,13 @@ export async function prepareResponsesRequest(
     admissionState.pendingHostAdmissionLease = admission.lease;
   }
 
+  const { aliasBlue, nativeBlue, restored } = prepareDaybreakSelection(req, route, config, logCtx, parsed._rawBody,
+    inboundWire === "responses" && options.admission?.kind === "loopback" && !credentialDomainWasRewritten
+    && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride ? originalSelector : undefined);
+  if (restored) {
+    parsed._rawBody = { ...parsed._rawBody as object, access_programs: restored };
+    rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
+  }
   let substituteMainCredential = false;
   let callerAuthHeaders: Headers;
   {
@@ -1801,6 +1808,8 @@ export async function prepareResponsesRequest(
       credentialDomainWasRewritten,
       conversationCarriesUploadedFiles(parsed._rawBody),
       parsed.options.serviceTier,
+      nativeBlue || aliasBlue
+        ? blueAccountSelection(nativeBlue ? route.modelId : route.provider.codexDaybreakModel, nativeBlue, logCtx) : undefined,
     );
     if (!finalAuth.ok) return finalAuth.response;
     admissionState.authCtx = finalAuth.authCtx;
@@ -1818,9 +1827,9 @@ export async function prepareResponsesRequest(
     if (mapped) return mapped;
     throw error;
   }
-  if (isCanonicalOpenAiForwardProvider(route.provider) && isCodexDaybreakAlias(route.modelId)) {
+  if (nativeBlue || aliasBlue) {
     try {
-      await prepareCodexDaybreakWire(parsed, route.provider, selectedForwardHeaders, logCtx, admissionState.authCtx, substituteMainCredential);
+      await prepareCodexDaybreakWire(parsed, route.provider, selectedForwardHeaders, logCtx, admissionState.authCtx, substituteMainCredential, nativeBlue ? route.modelId : undefined);
       daybreakDestination = { providerName: route.providerName, modelId: parsed.modelId };
       if (!routeAllowedByScope(admissionScope, daybreakDestination)) {
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
@@ -1833,11 +1842,14 @@ export async function prepareResponsesRequest(
       }
     } catch (error) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
+      if (error instanceof CodexDaybreakGrantError) logCtx.daybreakProgramReason = "no_eligible_account";
       const refusal = mapCodexAuthContextErrorToResponse(error, { now: Date.now() });
       if (refusal) return refusal;
       throw error;
     }
   }
+  // Account-bound aliases must have their concrete model before Auto looks up a rate.
+  applyJevQuotaPacing(parsed, route, admissionState.authCtx, Date.now(), config, selectedForwardHeaders, options.codexAuthPolicy);
   const wireDestination = { providerName: route.providerName, modelId: parsed._wireModelOverride ?? parsed.modelId };
   try {
     assertModelNotDenied(config.deniedModels, clientFacingModelText(inboundSelector), wireDestination);

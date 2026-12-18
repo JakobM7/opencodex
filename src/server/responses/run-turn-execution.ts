@@ -985,6 +985,7 @@ export async function executeResponsesRunTurn(
           declaredToolNames,
           bareCustomToolNames,
           enforceDeclaredToolNames,
+          comboAttempt: options.comboAttempt,
           // Same wire split: only a Responses client (Codex) needs the refusal as a failure.
           terminalRefusalAsFailed: enforceDeclaredToolNames,
           escapeMemoryCitationTags: enforceDeclaredToolNames,
@@ -1159,6 +1160,7 @@ export async function executeResponsesRunTurn(
         toolNsMap,
         declaredToolNames,
         enforceDeclaredToolNames,
+        comboAttempt: options.comboAttempt,
         escapeMemoryCitationTags: enforceDeclaredToolNames,
         toolParameterSchemas,
         freeformToolNames,

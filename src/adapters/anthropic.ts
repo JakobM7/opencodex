@@ -9,7 +9,6 @@ import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers
 import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
 import { reportResponseServedModel } from "../lib/response-served-model";
-import { observeOutbound } from "../usage/cache-diagnostic";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -853,7 +852,12 @@ function messagesToAnthropicFormat(
   const systemPrompt = [...originalSystem];
   const proxySystemPrompt = originalOwned.map(part => {
     if (part.advisorToolName === undefined || systemPrompt[part.blockIndex] !== part.suffix) return part;
-    const suffix = part.suffix.replace("`" + part.advisorToolName + "`", "`" + toolNames.toWire(part.advisorToolName) + "`");
+    const wireName = toolNames.toWire(part.advisorToolName);
+    const suffix = wireName === part.advisorToolName
+      ? part.suffix
+      : part.suffix
+        .split("`" + part.advisorToolName + "`").join("`" + wireName + "`")
+        .split("`tools." + part.advisorToolName + "`").join("`tools." + wireName + "`");
     systemPrompt[part.blockIndex] = suffix;
     return { ...part, suffix };
   });
@@ -1381,7 +1385,6 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       if (request.tierLog && fastSpeed?.value === "fast" && new URL(url).href === "https://api.anthropic.com/v1/messages") {
         request.tierLog.outcome.firstPartyAnthropicFast = true;
       }
-      observeOutbound(parsed._rawBody, body, headers, "proxy-synthesized", "anthropic");
       captureAnthropicRejectionPayloads(request, body, incoming?.translatorBudget);
       if (advisorCredential) hostedAdvisorCredentials.set(request, advisorCredential);
       return request;
