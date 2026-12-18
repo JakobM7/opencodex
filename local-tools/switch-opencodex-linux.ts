@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readlinkSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -13,6 +13,7 @@ const port = 10100;
 const unit = "opencodex-proxy.service";
 const repo = resolve(import.meta.dir, "..");
 const entry = join(repo, "src/cli/index.ts");
+const localBuild = join(repo, "dist/standalone", `bun-linux-${process.arch}`, "ocx");
 const override = join(process.env.XDG_RUNTIME_DIR!, "systemd/user", `${unit}.d`, "90-opencodex-dev-switch.conf");
 type Target = "dev" | "stable";
 
@@ -73,7 +74,7 @@ async function runningMode(group: string, lines: string[]): Promise<Target | nul
         !Number.isSafeInteger(info.pid) || !ownsPid(String(info.pid), group) ||
         !lines.some(line => line.includes(`pid=${info.pid},`))) return null;
     const args = readFileSync(`/proc/${info.pid}/cmdline`, "utf8").split("\0");
-    return args.includes(entry) ? "dev" : "stable";
+    return args.includes(entry) || args.includes(localBuild) || readlinkSync(`/proc/${info.pid}/exe`) === localBuild ? "dev" : "stable";
   } catch { return null; }
 }
 
@@ -135,15 +136,23 @@ async function main(action: string | undefined): Promise<void> {
   if (state.LoadState !== "loaded" || state.FragmentPath !== join(homedir(), ".config/systemd/user", unit)) {
     throw new Error("Der installierte Stable-Benutzerdienst fehlt. Richte ihn mit ocx service install ein.");
   }
-  if (state.DropInPaths && state.DropInPaths !== override) {
-    throw new Error("Der Stable-Dienst hat zusätzliche systemd-Overrides. Prüfe sie mit systemctl --user cat opencodex-proxy.service.");
+  const definition = readFileSync(state.FragmentPath, "utf8");
+  const legacy = join(`${state.FragmentPath}.d`, "50-local-dev-build.conf");
+  const migrate = existsSync(legacy);
+  const paths = (state.DropInPaths ?? "").split(" ").filter(Boolean);
+  // Only retire the old build selector if the entire command matches the installed service.
+  const start = definition.split(/\r?\n/).find(line => line.startsWith("ExecStart="));
+  const expected = start?.replace("exec '/usr/bin/ocx' start ", () => `exec ${shellQuote(localBuild)} start `);
+  if (paths.some(path => path !== override && path !== legacy) ||
+      (migrate && (expected === start || readFileSync(legacy, "utf8").trim() !==
+        `[Service]\nExecStart=\n${expected}`))) {
+    throw new Error(`Unbekannte systemd-Overrides. Prüfe sie mit systemctl --user cat ${unit}.`);
   }
   if (foreign) throw new Error(`Ein anderer Prozess belegt Port ${port}.`);
   if (!mode && state.ActiveState !== "inactive" && state.ActiveState !== "failed" && action === "dev") {
     throw new Error("Der Stable-Dienst läuft oder startet, antwortet aber noch nicht auf Port 10100. Warte kurz oder wähle Stable.");
   }
 
-  const definition = readFileSync(state.FragmentPath, "utf8");
   const parsed = parseSystemdUnitHomes(definition);
   if (parseBakedListenPort(() => definition) !== port || parsed.kind !== "parsed" ||
       !isAbsolute(parsed.homes.opencodexHome ?? "") || !isAbsolute(parsed.homes.codexHome ?? "")) {
@@ -162,7 +171,7 @@ async function main(action: string | undefined): Promise<void> {
   if (claudePort && (claudeListeners.length ? !ownsListeners(claudeListeners, group) : await reachableOutsideLinuxListeners(claudePort))) {
     throw new Error(`Ein anderer Prozess belegt den Claude-Proxyport ${claudePort}.`);
   }
-  if (mode === action && existsSync(override) === (action === "dev") &&
+  if (!migrate && !paths.includes(legacy) && mode === action && existsSync(override) === (action === "dev") &&
       (!claudePort || claudeListeners.length)) {
     console.log(`${label} läuft bereits auf Port ${port}.`);
     return;
@@ -176,12 +185,22 @@ async function main(action: string | undefined): Promise<void> {
     if (!check.success) throw new Error("Dev konnte die gemeinsame Konfiguration nicht prüfen. Prüfe Bun, die Checkout-Abhängigkeiten und config.json.");
   }
 
-  setDevOverride(action === "dev" ? devOverride(opencodexHome!) : null);
+  const backup = migrate ? `${legacy}.${randomUUID()}.bak` : null;
+  const previous = existsSync(override) ? readFileSync(override, "utf8") : null;
+  if (backup) renameSync(legacy, backup);
   try {
+    setDevOverride(action === "dev" ? devOverride(opencodexHome!) : null);
     systemctl("daemon-reload");
     systemctl("restart", unit);
     await waitFor(action, claudePort);
   } catch (error) {
+    if (backup) {
+      renameSync(backup, legacy);
+      setDevOverride(previous);
+      systemctl("daemon-reload");
+      systemctl("restart", unit);
+      throw error;
+    }
     if (action === "stable") throw error;
     setDevOverride(null);
     try {
@@ -193,6 +212,7 @@ async function main(action: string | undefined): Promise<void> {
     }
     throw new Error(`${(error as Error).message}\nStable läuft wieder auf Port ${port}.`);
   }
+  if (backup) console.log(`Bisheriger Dev-Override gesichert unter ${backup}`);
   console.log(`${action === "dev" ? "Dev" : "Stable"} läuft auf Port ${port}.`);
 }
 

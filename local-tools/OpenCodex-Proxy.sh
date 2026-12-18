@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -u
 
 action=${1:-}
 if [[ -z $action ]]; then
+    # File managers can launch executable scripts without a terminal.
+    if [[ ! -t 0 && ! -p /dev/stdin && ! -f /dev/stdin && ( -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ) ]]; then
+        for terminal in xdg-terminal-exec konsole gnome-terminal x-terminal-emulator xterm; do
+            command -v "$terminal" >/dev/null || continue
+            case $terminal in
+                xdg-terminal-exec) exec "$terminal" bash "$0" ;;
+                gnome-terminal) exec "$terminal" -- bash "$0" ;;
+                *) exec "$terminal" -e bash "$0" ;;
+            esac
+        done
+    fi
     printf '%s\n\n' 'OpenCodex auf Port 10100. Der Wechsel unterbricht laufende Anfragen.' \
         'Stable und Dev nutzen dieselbe Konfiguration.'
     printf '%s\n' '1. Dev aktivieren' '2. Stable wiederherstellen' '3. Status anzeigen'
