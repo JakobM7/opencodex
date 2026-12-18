@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readlinkSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readlinkSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -14,7 +14,8 @@ const unit = "opencodex-proxy.service";
 const repo = resolve(import.meta.dir, "..");
 const entry = join(repo, "src/cli/index.ts");
 const localBuild = join(repo, "dist/standalone", `bun-linux-${process.arch}`, "ocx");
-const override = join(process.env.XDG_RUNTIME_DIR!, "systemd/user", `${unit}.d`, "90-opencodex-dev-switch.conf");
+const relativeOverride = join("systemd/user", `${unit}.d`, "90-opencodex-dev-switch.conf");
+const override = join(process.env.XDG_RUNTIME_DIR!, relativeOverride);
 type Target = "dev" | "stable";
 
 function systemctl(...args: string[]): void {
@@ -105,6 +106,40 @@ function setDevOverride(text: string | null): void {
   }
 }
 
+// Keep the shell's cached command path valid. The runtime drop-in disappears
+// on logout, so the same launcher also follows systemd back to Stable.
+function installCli(start: string | undefined): string {
+  const stable = start?.match(/exec '(\/[^'\\%$]+\/ocx)' start --port 10100\b/)?.[1];
+  const cli = join(process.env.BUN_INSTALL || join(homedir(), ".bun"), "bin/ocx");
+  if (!stable || stable === cli || !Bun.which(stable)) {
+    throw new Error("Der Stable-Startbefehl muss einen separaten ausführbaren ocx-Pfad enthalten.");
+  }
+  const header = "#!/bin/sh\n# Managed by OpenCodex-Proxy.sh (Linux)\n";
+  const script = header +
+    'runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\n' +
+    `if [ -f "$runtime_dir/${relativeOverride}" ]; then\n` +
+    `  exec ${shellQuote(process.execPath)} ${shellQuote(entry)} "$@"\n` +
+    `fi\nexec ${shellQuote(stable)} "$@"\n`;
+  const current = lstatSync(cli, { throwIfNoEntry: false });
+  if (current) {
+    const target = current.isSymbolicLink() ? resolve(dirname(cli), readlinkSync(cli)) : null;
+    const contents = current.isFile() && current.size < 8192 ? readFileSync(cli, "utf8") : "";
+    if (target !== localBuild && target !== stable && !contents.startsWith(header)) {
+      throw new Error(`${cli} gehört zu einer anderen Installation und bleibt unverändert.`);
+    }
+    if (contents === script && Bun.which(cli)) return cli;
+  }
+  mkdirSync(dirname(cli), { recursive: true });
+  const pending = `${cli}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(pending, script, { flag: "wx", mode: 0o755 });
+    renameSync(pending, cli);
+    return cli;
+  } finally {
+    rmSync(pending, { force: true });
+  }
+}
+
 function devOverride(home: string): string {
   const command = `cd ${shellQuote(repo)} || exit 1; ` +
     buildServiceShellCommand(process.execPath, entry, port, join(home, "service-api-token"));
@@ -170,6 +205,10 @@ async function main(action: string | undefined): Promise<void> {
   const claudeListeners = claudePort ? listeners(claudePort) : [];
   if (claudePort && (claudeListeners.length ? !ownsListeners(claudeListeners, group) : await reachableOutsideLinuxListeners(claudePort))) {
     throw new Error(`Ein anderer Prozess belegt den Claude-Proxyport ${claudePort}.`);
+  }
+  const cli = installCli(start);
+  if (Bun.which("ocx") !== cli) {
+    console.warn(`In dieser Umgebung hat ${dirname(cli)} im PATH keinen Vorrang. Verwende ${cli} für die gewählte Version.`);
   }
   if (!migrate && !paths.includes(legacy) && mode === action && existsSync(override) === (action === "dev") &&
       (!claudePort || claudeListeners.length)) {
