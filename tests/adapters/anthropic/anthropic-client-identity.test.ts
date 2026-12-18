@@ -37,6 +37,24 @@ describe("observed Claude Code identity", () => {
     expect(hasObservedAnthropicClientIdentity(undefined)).toBe(false);
     expect(hasObservedAnthropicClientIdentity({} as AnthropicClientIdentity)).toBe(false);
   });
+  test("a host-embedded Claude Code entrypoint (T3 Code) keeps the bundle and its native betas", () => {
+    // Real T3 Code wire shape: CLAUDE_CODE_ENTRYPOINT=t3-code on an otherwise standard Claude Code bundle.
+    const userAgent = "claude-cli/2.1.352 (external, t3-code)";
+    const clientIdentity = captureAnthropicClientIdentity(new Headers({ ...observed, "User-Agent": userAgent }));
+    expect(hasObservedAnthropicClientIdentity(clientIdentity)).toBe(true);
+    // The native betas the T3 session lost in the field (`anthropic-beta-dropped=...`).
+    const betas = ["advanced-tool-use-2025-11-20", "advisor-tool-2026-03-01", "effort-2025-11-24",
+      "per-turn-control-2026-07-01", "mid-conversation-tool-changes-2026-07-01", "thinking-token-count-2026-05-13"];
+    const built = buildAnthropicMessagesPassthroughRequest(provider, "m", body, undefined,
+      { clientIdentity, callerAnthropicBeta: betas.join(",") });
+    expect(new Headers(built.headers).get("user-agent")).toBe(userAgent);
+    for (const beta of betas) expect(built.headers["anthropic-beta"].split(",")).toContain(beta);
+    expect(built.droppedBetas).toBe(false);
+    // The entrypoint alone never selects the lane: the rest of the bundle is still required.
+    const noApp = new Headers({ ...observed, "User-Agent": userAgent });
+    noApp.delete("X-App");
+    expect(captureAnthropicClientIdentity(noApp)).toBeUndefined();
+  });
   test("a background Claude Code session (X-App: cli-bg) is observed and forwards its own X-App", () => {
     const identity = captureAnthropicClientIdentity(new Headers({ ...observed, "User-Agent": "claude-cli/2.1.322 (external, cli)", "X-App": "cli-bg" }));
     expect(hasObservedAnthropicClientIdentity(identity)).toBe(true);
@@ -107,7 +125,7 @@ describe("observed Claude Code identity", () => {
   });
   test("UA alone, unknown clients, malformed, oversized and duplicate required values fall back", () => {
     expect(captureAnthropicClientIdentity(new Headers({ "User-Agent": UA }))).toBeUndefined();
-    for (const [name, value] of [["User-Agent", "third-party/1.0"], ["User-Agent", "claude-cli/2.1.288 (external, arbitrary-token)"], ["User-Agent", "claude-cli/2.1.327 (external, t3-code)"],
+    for (const [name, value] of [["User-Agent", "third-party/1.0"], ["User-Agent", "claude-cli/2.1.288 (external, arbitrary-token)"], ["User-Agent", "claude-cli/2.1.327 (external, t3-code-other)"],
       ["User-Agent", "claude-cli/2.1.327 (external, local_projects-other)"], ["User-Agent", "claude-cli/2.1.282 (external, claude desktop)"],
       ["User-Agent", "x".repeat(513)], ["X-App", "web"], ["X-Claude-Code-Session-Id", "fixture-not-uuid"], ["X-Stainless-Runtime", "python"]]) {
       expect(captureAnthropicClientIdentity(new Headers({ ...observed, [name!]: value! }))).toBeUndefined();

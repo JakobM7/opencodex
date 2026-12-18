@@ -328,7 +328,7 @@ describe("managed native Messages over Anthropic OAuth", () => {
     expect(serialized).not.toContain(SIGNATURE);
   });
 
-  test.each(["cli", "local_projects"])("%s identity survives credential refresh and selected account switch", async (entrypoint) => {
+  test.each(["cli", "local_projects", "t3-code"])("%s identity survives credential refresh and selected account switch", async (entrypoint) => {
     const ids = await seed(2);
     await markAccountNeedsReauth("anthropic", ids[1]!, true);
     const uuidA = "11111111-1111-4111-8111-111111111111";

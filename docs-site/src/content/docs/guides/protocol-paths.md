@@ -168,7 +168,8 @@ These paths still use the internal Responses bridge or are not covered:
   identity headers, preserving its allowlisted native feature betas on first-party Anthropic requests.
   Claude cloud project children that send the exact `local_projects` user-agent entrypoint with the
   same required headers retain their observed identity and allowlisted native feature betas.
-  These requests follow the existing ingress routing rules.
+  These requests follow the existing ingress routing rules. T3 Code sessions that send the exact
+  `t3-code` entrypoint are treated the same way; the label is forwarded unchanged.
 - Native Chat over OAuth is not planned. Native Messages over Anthropic OAuth includes pooled
   accounts under the same native eligibility and credential-binding rules.
 - The managed native Messages path forwards a caller's `anthropic-beta` values only from a short

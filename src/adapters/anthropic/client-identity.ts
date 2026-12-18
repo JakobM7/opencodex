@@ -26,6 +26,9 @@ function valid(name: typeof NAMES[number], value: string): boolean {
     return entrypoint === "cli" || entrypoint === "sdk-cli" || entrypoint === "sdk" || entrypoint === "sdk-ts"
       // First-party project children use a wire label independent of the host routing surface.
       || entrypoint === "local_projects"
+      // T3 Code runs the unmodified Claude Code binary with CLAUDE_CODE_ENTRYPOINT=t3-code. The label
+      // is forwarded unchanged; without it the native betas are dropped and deferred tools 400 upstream.
+      || entrypoint === "t3-code"
       || (DESKTOP_ENTRYPOINTS as readonly string[]).includes(entrypoint ?? "");
   }
   if (name === "X-App") return CLAUDE_CODE_APPS.has(value);
