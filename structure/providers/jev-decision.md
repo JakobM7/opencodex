@@ -74,12 +74,26 @@ supplies a positive safe-integer input-token estimate via `resolveJevEstimatedIn
 `tests/fixtures/jev-typesafe-request-golden.json` stays byte-for-byte unchanged. All three text samples omit recognized Codex protected envelopes
 and Claude Code `<system-reminder>` blocks before clipping, including nested and unclosed blocks.
 Only an envelope-only `codex_internal_context` goal outside a reminder may supply a fallback task;
-reminder-only text supplies no task. Reminder-free inputs keep their existing sampling behavior.
+reminder-only text supplies no task.
+Codex v2 `NEW_TASK` and `FOLLOWUP_TASK` items supersede earlier user context even when their
+payload is empty or opaque. The task sample excludes the routing header. A later user request
+takes precedence. For a model opted into `v2-plaintext`, the server can also supply one
+readable plaintext slot after the header. Mixed and opaque slots are excluded using the
+existing ciphertext classifiers. The proxy marks converted agent messages privately and stores
+their indices in the snapshot, including the stub for a spilled entry. The spill payload stays
+readable by older versions. An empty list identifies known history with no converted messages.
+With no list, the proxy restores the history for inference but excludes it from all JEV samples.
+The chain stays unmarked on save, so another restart cannot promote unknown history to trusted
+user text. JEV can still sample fresh input. Restored slots with known origins require the same
+model opt-in. A known user quotation of a routing header remains user text across replay.
+The input dispatched to the target is unchanged.
 When routing to a Decisions endpoint (`isDecisionsEndpoint`), `formatDecisionsInput` projects this state into
 a formatted plain-text `input` string: `Task:` with user task text, `Signals:` (`has_image`, `tool_history`
 when present), `Recent Assistant:` prior assistant text, and `Recent Tool Call:` / `Tool Output:` from step
 history. Route choices are sent in `questions` as `{ value, description }` entries, joining target criterion
-descriptions with operator `modelProfile` notes when configured.
+descriptions (including optional relative cost-tier clauses) with each target's operator `modelProfile`
+note by default; when `decisionTrustModelProfiles` is enabled, the resolved profile (the built-in
+profile when one exists, otherwise the operator note) is used instead.
 
 Answer selection and probability validation (`parseJevDecision` in `src/combos/jev.ts`):
 The parser accepts answers as an object (`payload.answers.route`) or an array (`payload.answers`),
@@ -102,8 +116,12 @@ caller cancellation takes precedence over the local outcome at those checkpoints
 is best effort and never awaited. The separate decision deadline remains a `timeout` gate. Its request builder
 receives `model`, `descriptiveCriteria`, and optional canonical gateway `url` after authorization/credential resolution; its answer parser
 runs inside the cancellation boundary. Without caller cancellation, question-specific local refusals and
-invalid answers retain their existing gates. `tests/routing/jev-service-exchange.test.ts` exercises this seam
-independently of route questions; `tests/routing/jev-typesafe-golden.test.ts` keeps the unchanged route bytes authoritative.
+invalid answers retain their existing gates. Each failed exchange also carries an internal kind: `configuration`
+for an unusable or missing row, `authorization` for a destination denial, `preparation` for a local question
+refusal or over-cap request, `answer` for an oversized, malformed or rejected remote answer, and `transport` for
+redirects, HTTP failures, timeouts, and network errors. Public decision gates are unchanged.
+`tests/routing/jev-service-exchange.test.ts` exercises this seam independently of route questions and pins the
+classification; `tests/routing/jev-typesafe-golden.test.ts` keeps the unchanged route bytes authoritative.
 Missing credentials or safe state, transport failures, and invalid answers fail open to the first eligible
 target; no response can escape the configured choice map.
 The direct TypeSafe and System One decision destinations are checked against the parent API key's resolved
@@ -283,6 +301,27 @@ JEV decision, keyed by target; built-in `instructions.model_profiles` and the
 target/effort allowlist stay authoritative. The note reaches TypeSafe with each
 applicable decision, so operators must keep secrets and private paths out of it.
 An absent note leaves the prior decision payload shape intact.
+`decisionTrustModelProfiles: true` is the JEV-only opt-in that also uses a target's
+trimmed note as its `instructions.model_profiles` entry on TypeSafe and System One when
+no built-in profile applies; built-in profiles still win. Decisions choice descriptions use the resolved
+profile instead of the raw note when enabled, and the model backend appends the
+resolved profile to each option description only when enabled. If the expanded model
+payload or its serialized invoker envelope (including optional reasoning overhead)
+exceeds 64 KiB, the model backend retries from the original quota-bearing rows without
+trusted profile expansion so bounded state notes and any fitting quota guidance can
+still reach the model; if the rebuilt request still exceeds 64 KiB, it fails open with
+the invalid gate without invoking the model. Other decision backends count operator cost tiers and trusted
+profiles toward the same 64 KiB cap and fail open to the first eligible target if an
+expanded decision still does not fit. Absent or false adds no trusted-profile expansion;
+configured cost tiers still affect the payload.
+The optional `targets[].costTier` (`"low"`, `"medium"` or `"high"`) is
+validated at the same input boundary and stored sparsely; `null` clears management
+input. When present it projects as `cost_tier` on structured criteria, adds a relative
+cost clause to descriptive criteria and option descriptions, and adds cost guidance to
+the question, Decisions and model-backend instructions. No cost tier, with profile trust
+absent or false, leaves every payload byte unchanged. Neither field alters eligibility,
+fallback order, or effort
+allowlists; both count toward the 64 KiB decision request cap.
 
 `src/server/responses/core-combo.ts` computes current eligibility and asks JEV once for the initial pick.
 Candidate enumeration carries the initial pick's request-scoped cooldown reservation and cannot

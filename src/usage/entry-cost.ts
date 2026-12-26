@@ -7,6 +7,7 @@
  */
 import type { PersistedUsageEntry } from "./log";
 import { usageModelPriceOptions } from "./model-identity";
+import { usageDisplayTotalTokens } from "./totals";
 import {
   estimateAttemptCost,
   estimateRequestCost,
@@ -54,7 +55,7 @@ export function computeEntryCost(entry: PersistedUsageEntry): EntryCostInfo {
       }
     }
     // An unmeasured leg that may have generated billed tokens leaves the total unknown, not short.
-    const unknownCost = entry.attempts.some((attempt, index) =>
+    const unknownCost = entry.droppedAttempts?.some(group => group.costUnknown) === true || entry.attempts.some((attempt, index) =>
       !attemptEstimates[index] && (!attempt.usage || !isMeasuredStatus(attempt.usageStatus)) && !spentNothing(attempt));
     return { tier, estimate: null, attemptEstimates, costTotal, isPriced: isPriced && !unknownCost };
   }
@@ -77,13 +78,19 @@ export function computeEntryCost(entry: PersistedUsageEntry): EntryCostInfo {
 
 export function addEstimatedCost(
   totals: UsageSummaryTotals,
-  entry: Pick<PersistedUsageEntry, "usageStatus" | "usage" | "attempts">,
+  entry: Pick<PersistedUsageEntry, "usageStatus" | "usage" | "attempts" | "totalTokens">,
   costInfo: EntryCostInfo,
 ): void {
   // A row of attempts reads `unreported` when any leg lacks usage. Once one leg is measured the row
   // is metered and the attempt-level pricing decides, matching the model and provider breakdowns.
-  const measuredAttempt = entry.attempts?.some(attempt => attempt.usage && isMeasuredStatus(attempt.usageStatus));
-  if (!measuredAttempt
+  const measuredAttempt = entry.attempts?.some(attempt =>
+    isMeasuredStatus(attempt.usageStatus)
+    && usageDisplayTotalTokens(attempt.usage, attempt.totalTokens) !== undefined);
+  // A measured total-only observation is metered even though it has no input/output breakdown to
+  // price; it belongs in unpricedRequests, never unmeteredRequests.
+  const measuredTotalOnly = !entry.usage && !entry.attempts?.length
+    && isMeasuredStatus(entry.usageStatus) && usageDisplayTotalTokens(entry.usage, entry.totalTokens) !== undefined;
+  if (!measuredAttempt && !measuredTotalOnly
     && (entry.usageStatus === "unreported" || entry.usageStatus === "unsupported"
       || (!entry.usage && !entry.attempts?.length))) {
     totals.unmeteredRequests += 1;

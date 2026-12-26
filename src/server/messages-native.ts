@@ -4,7 +4,7 @@ import { recordSessionInspectorPayload, wrapSessionInspectorResponse } from "../
 import { MessagesSseFrameContext, messagesSseEchoRenamedError, messagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
 import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
-import { upstreamErrorIsLocal } from "./request-log-failure-detail";
+import { recordSyntheticReplayRefusal, upstreamErrorIsLocal } from "./request-log-failure-detail";
 import { boundedMessagesDisplayCount, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
 import { attachComboFailureEvidence, carryProxyError, isProxyError, markProxyError, markProxyQuotaExhaustion } from "../lib/client-error-body";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/account-auto-pause";
@@ -43,13 +43,14 @@ import { enforceAnthropicImageLimits } from "../adapters/anthropic-image-guard";
 import { normalizeAnthropicImages } from "../adapters/anthropic-image-normalize";
 import { formatAnthropicErrorBody, resolveAnthropicMessagesUrl } from "../adapters/anthropic";
 import {
-  anthropicMessagesNativeWireBody,
+  anthropicMessagesNativeCountBody,
   buildAnthropicMessagesPassthroughRequest,
   type AnthropicMessagesPassthroughRequest,
 } from "../adapters/anthropic/passthrough";
 import { effortFromOutputConfig, nativeAnthropicProjection, resolveInboundModel } from "../claude/inbound";
 import { anthropicErrorBody, claudeOverflowSsePayload, claudePromptTooLongMessage, collectAnthropicMessage, isContextOverflowText, isThroughputLimitText } from "../claude/outbound";
 import type { AdmissionLease } from "../lib/admission";
+import { resolveContextPrincipal } from "./auth-cors";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { classifyError } from "../lib/errors";
 import { relaySseWithPayloadRewrite } from "./sse-payload-rewrite";
@@ -162,6 +163,7 @@ import { sseFieldValue } from "../lib/sse-decoder";
 import { admissionModelDeniedResponse, projectAdmissionModelDeniedLog, type AdmissionModelScope } from "./admission-model-scope";
 import { nativeMessagesToolScopeDenial } from "./messages-native-scope";
 import { retainUpstreamMessagesRequestId } from "./messages-response-headers";
+import { anthropicUsageLimitHeaders } from "./anthropic-rate-limit-headers";
 import { runInTurnReplayIngress } from "../lib/turn-replay-gate";
 
 export {
@@ -233,6 +235,7 @@ type FinishLog = NativeMessagesFinishLog;
 
 interface NativeMessagesExecution extends HandleNativeMessagesOptions {
   finishLog: NativeMessagesFinishLog;
+  reviewForwarded?: WeakSet<RequestLogContext>;
   sendBudget?: RequestExecutionBudget;
   comboDispatchPermit?: SingleUseDispatchPermit;
   turnAdmissionLease?: AdmissionLease;
@@ -244,12 +247,27 @@ interface NativeMessagesExecution extends HandleNativeMessagesOptions {
 export function createNativeMessagesComboSource(input: Omit<HandleNativeMessagesOptions, "route" | "body"> & {
   envelope: ProtocolEnvelope;
 }): ComboProtocolSource {
+  // The final response and protocol trace belong to the parent. Discarded candidates
+  // must not mark it or consume the one-time warning for a lane.
+  const reviewForwarded = requestsAutoModeReview(input.callerAnthropicBeta, input.envelope.readBody())
+    ? new WeakSet<RequestLogContext>() : undefined;
   return {
     inbound: "messages",
     envelope: input.envelope,
     selector: input.selector,
+    onChildCommitted(childLog, native) {
+      if (reviewForwarded && !reviewForwarded.has(childLog)) {
+        reportAutoModeReviewUnavailable(input.logCtx, native ? "native" : "translated");
+      }
+    },
+    onChildFailed(childLog, native) {
+      if (reviewForwarded && !reviewForwarded.has(childLog)) {
+        reportAutoModeReviewUnavailable(input.logCtx, native ? "native" : "translated");
+      }
+    },
     dispatchNativeChild: child => runNativeMessagesAttempt({
       ...input, logIds: undefined, logCtx: child.childLog, route: child.route,
+      reviewForwarded,
       body: nativeAnthropicProjection(child.body, input.translatorBudget),
       selector: { ...input.selector, routeSelector: String(child.body.model ?? "") },
       finishLog: child.finishLog, sendBudget: child.sendBudget,
@@ -596,6 +614,10 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       const response = markProxyError(fail(429, message, "rate_limit_error"), date === undefined ? undefined : "usage");
       const advice = error.retryAfterSeconds !== null ? formatClientRetryAfter(error.retryAfterSeconds) : undefined;
       if (advice !== undefined) response.headers.set("retry-after", advice);
+      // A combo child's refusal is not the client's answer: another target may still serve the turn.
+      if (options.comboDispatchPermit === undefined) {
+        for (const [name, value] of Object.entries(anthropicUsageLimitHeaders(error.usageLimit))) response.headers.set(name, value);
+      }
       return error.usageLimit !== null && logCtx.comboQuotaOnlyFallback ? markProxyQuotaExhaustion(response) : response;
     }
     if (error instanceof OAuthAccountPausedError) return markProxyError(fail(403, publicOAuthAuthenticationErrorMessage(error), "permission_error"), publicOAuthErrorPresentation(error));
@@ -723,6 +745,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       providerAccountUuid: oauthBinding?.providerAccountUuid,
       clientIdentity: options.clientIdentity,
       sessionKey: oauthBinding?.sessionKey ?? options.sessionKey,
+      incomingHeaders: req.headers,
+      clientPrincipalId: resolveContextPrincipal(req, config, options.admission),
     });
     if (built.strippedOpaqueState && rejectUnrepresentable) throw new NativeOpaqueStateRefusal();
     if (built.droppedBetas) {
@@ -731,7 +755,11 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     }
     if (built.strippedOpaqueState) addProtocolEntryReason(logCtx, "opaque-state-stripped");
     // The review pair goes out only to first-party Anthropic for a recognized client.
-    if (requestsAutoModeReview(options.callerAnthropicBeta, body) && !Object.hasOwn(built.wireBody, "safeguards")) {
+    if (options.reviewForwarded) {
+      // A credential change rebuilds the wire body. Only its last disposition counts.
+      if (Object.hasOwn(built.wireBody, "safeguards")) options.reviewForwarded.add(logCtx);
+      else options.reviewForwarded.delete(logCtx);
+    } else if (requestsAutoModeReview(options.callerAnthropicBeta, body) && !Object.hasOwn(built.wireBody, "safeguards")) {
       reportAutoModeReviewUnavailable(logCtx, "native");
     }
     return built;
@@ -1194,6 +1222,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
     }
+    recordSyntheticReplayRefusal(logCtx, response);
     return retainUpstreamMessagesRequestId(nativeMessagesErrorResponse(response, bodyText, finishLog, route.providerName, activeProvider), response.headers);
   }
 
@@ -1517,6 +1546,7 @@ export function nativeMessagesCountBody(
   body: Rec,
   rows: Pick<NativeMessagesSelector, "effortRow" | "fastRow">,
   clientIdentity?: AnthropicClientIdentity,
+  callerAnthropicBeta?: string | null,
 ): Rec | undefined {
   if (typeof body.model !== "string") return undefined;
   try {
@@ -1541,7 +1571,7 @@ export function nativeMessagesCountBody(
     };
     if (nativeMessagesDeclineReason(route, body, config, selector) !== undefined) return undefined;
     // The body without a credential: counting never resolves or refreshes an OAuth account.
-    return anthropicMessagesNativeWireBody(route.provider, route.modelId, body, { clientIdentity }).wireBody;
+    return anthropicMessagesNativeCountBody(route.provider, route.modelId, body, { clientIdentity, callerAnthropicBeta });
   } catch {
     return undefined;
   }

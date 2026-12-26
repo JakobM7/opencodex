@@ -16,7 +16,7 @@ import { addProtocolEntryReason } from "../../protocols/trace";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation, routeEvidence } from "./request-prepare-direct-lane";
-import { capturePolicyRequestRoute, assertPolicyNormalizedRoute, recordPolicyPreparedDestination, policyCandidateRefusalResponse, markPolicyCandidateRefusal, MandatoryToolChoiceUnavailableError, mandatoryToolChoiceUnavailableResponse } from "./policy-request-scope";
+import { capturePolicyRequestRoute, assertPolicyNormalizedRoute, recordPolicyPreparedDestination, policyCandidateRefusalResponse, markPolicyCandidateRefusal, MandatoryToolChoiceUnavailableError } from "./policy-request-scope";
 import { agentTaskRecoveryConfig, restoreCachedEncryptedAgentTasks, recoverEncryptedAgentTaskWithResult } from "./agent-task-recovery";
 import { admitParsedJsonRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes, takeParsedRequestBody } from "../request-decompress";
 import {
@@ -34,7 +34,7 @@ import {
 import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { requireSendAdmission } from "./send-admission";
 import { parseSyntheticRowId } from "../fast-row";
-import { resolveComboId, comboIdFromRawBody, comboExclusion, getCombo, NoAvailableComboTargetsError, pickComboTarget, targetKey } from "../../combos";
+import { assertComboCodexAccountBinding, resolveComboId, comboIdFromRawBody, comboExclusion, getCombo, NoAvailableComboTargetsError, pickComboTarget, targetKey } from "../../combos";
 import { INTERCEPT_TARGET_UNAVAILABLE_CODE, interceptTargetUnavailableResponse, resolveChosenTarget, resolveShadowCallTarget } from "./shadow-target-availability";
 import {
   MEMORY_MODEL_TARGET_UNAVAILABLE_CODE,
@@ -89,7 +89,7 @@ import {
 } from "../../responses/state";
 import { assertModelNotDenied, modelDeniedResponse, ModelDeniedError, projectModelDeniedLog } from "../../lib/denied-models";
 import { formatErrorResponse } from "../../bridge";
-import { chatCanPreserveMandatoryToolChoice } from "./combo-required-tool-contract";
+import { assertMandatoryToolChoice, refuseForcedChoiceBeforeRecovery, refuseMandatoryToolChoice } from "./mandatory-tool-choice";
 import { mapCodexAuthContextErrorToResponse } from "./codex-auth-error";
 import type { OcxConfig, OcxParsedRequest } from "../../types";
 import { buildToolBridgeMaps } from "./collaboration";
@@ -106,14 +106,13 @@ import {
   captureRouteStaticPolicy,
   comboDestinationQuotaExhausted,
   previewRouteModel,
-  resolvedComboDestination,
-  routeConcreteModel,
-  routeCompactionModel,
-  routeModel,
+  resolvedComboDestination, routeComboTargetModel, routeBoundComboChildModel,
+  routeConcreteModel, routeCompactionModel, routeModel,
   NoEligiblePolicyCandidateError,
   AnthropicSecondaryInstanceUnavailableError,
 } from "../../router";
 import { comboTargetRequiresConsent, liveComboSendRequiresConsent } from "./combo-admission-snapshot";
+import { admittedRouteSelectionConfig, comboExpectedBindingRemoval } from "./combo-target-binding";
 import { resolvePolicyProfileId } from "../../routing/profile";
 import { OPENAI_CODEX_PROVIDER_ID, isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { resolveNativeReasoningRetention } from "../../config/schema/native-reasoning-retention";
@@ -253,7 +252,7 @@ export async function prepareResponsesRequest(
   );
   // After the diagnostic above: a body prompt_cache_key stands in for a missing session header (#9137).
   const promotedSessionId = inboundWire === "responses" && options.promptCacheKeyIsSharedCohort !== true
-    ? promotePromptCacheKeySession(req.headers, body, options.admission) : undefined;
+    ? (options.promotedPromptCacheSessionId ?? promotePromptCacheKeySession(req.headers, body, options.admission)) : undefined;
   // Hard-lock side reroutes need the caller's own selection before any step rewrites it.
   const hardLockProvenance = !concreteSelection && !options.internalDecisionCall && inboundWire === "responses"
     ? captureSessionProvenance(req, config, options, body) : undefined;
@@ -414,6 +413,7 @@ export async function prepareResponsesRequest(
     restoreDirectRequestConversation(options, body, logCtx);
     return requestDispatchers.handleComboResponses(req, body, comboId, config, logCtx, {
       ...options,
+      ...(promotedSessionId ? { promotedPromptCacheSessionId: promotedSessionId } : {}),
       ...(shadowLocalScope ? { shadowFollowLocalScope: shadowLocalScope } : {}),
       // Concrete combo child selectors no longer match the shadow source model. Carry the
       // interception decision explicitly so provider-specific helper isolation still applies.
@@ -578,15 +578,15 @@ export async function prepareResponsesRequest(
       parsed._anthropicInbound = true;
       if (parsed.options.textFormat?.type === "json_schema") parsed._structuredOutputConformance = true;
     }
+    if (options.inboundWire === "chat") parsed._chatInbound = true;
     if (options.advisorInternal || options.internalSidecarCall || options.internalDecisionCall) {
       parsed._proxyOwnedSystemPrompt = true;
     }
     // Codex's own "new" turn metadata, for the experimental Anthropic perMessageEffort option (#6895).
     parsed._codexNewHistory = codexTurnStartsNewHistory(body, req.headers, options.inboundTransport);
     parsed._promptCacheKeyIsSharedCohort = options.promptCacheKeyIsSharedCohort;
-    // The body may have been rebuilt since the inbound observation (previous-response
-    // expansion); alias the parsed raw body to the same draft so the outbound
-    // observation at the adapter seam still finds it.
+    if (promotedSessionId && options.promptCacheKeyIsSharedCohort !== false) parsed._promotedPromptCacheSessionId = promotedSessionId;
+    // Alias any rebuilt raw body back to the same cache-diagnostic draft for the adapter seam.
     rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
     // Captured before any parser mutates it, so both grammars see the client's id.
     const { fastRow, effortRow } = parseSyntheticRowId(parsed.modelId, config);
@@ -778,7 +778,7 @@ export async function prepareResponsesRequest(
     });
     if (pinned === "quota-exhausted") throw new ComboToolTargetQuotaExhaustedError();
     if (!pinned) throw new ComboToolTargetUnavailableError();
-    const routed = routeConcreteModel(config, `${pinned.target.provider}/${pinned.target.model}`);
+    const routed = routeComboTargetModel(config, pinned.target);
     const pinnedRoute: RouteResult = { ...routed, combo: pinned, routeKind: "combo",
       routeReason: routed.routeReason === "blocked-model-redirect" ? "blocked-model-redirect" : COMBO_TOOL_LOOP_PIN_REASON };
     if (comboTargetRequiresConsent(config, pinned.target, true, pinnedRoute)
@@ -822,6 +822,7 @@ export async function prepareResponsesRequest(
     return { from, to: selector, pinned: true };
   };
   const captureInboundRoutePolicy = (candidate: RouteResult, captureRequestPolicy = true): RouteResult => {
+    assertComboCodexAccountBinding(candidate, options.comboExpectedCodexAccount);
     const recoveryProvider = options.compactionRecoveryTargetProvider;
     if (recoveryProvider !== undefined && (candidate.providerName !== recoveryProvider
       || candidate.credentialDomainRewrite || candidate.combo || candidate.routeKind === "policy")) {
@@ -854,7 +855,7 @@ export async function prepareResponsesRequest(
         throw new NoAvailableComboTargetsError(candidate.combo.comboId,
           comboExclusion(config, candidate.combo.comboId, target => !metered(target), repickNow, quotaExhausted));
       }
-      const routed = routeConcreteModel(config, `${pick.target.provider}/${pick.target.model}`);
+      const routed = routeComboTargetModel(config, pick.target);
       candidate = { ...routed, combo: pick, routeKind: "combo", routeReason: routed.routeReason === "blocked-model-redirect" ? "blocked-model-redirect" : "combo-pick" };
     }
     // The collapsed pick skips executeComboResponses, so its model lock is enforced here.
@@ -900,11 +901,9 @@ export async function prepareResponsesRequest(
     // may fall back to the configured default provider; combo attempts and the
     // later fallback/recovery re-routes keep the ordinary reservation.
     const routeInbound = (modelId: string) => {
-      const resolved = concreteSelection
-        ? routeConcreteModel(config, modelId)
-        : parsed._compactionRequest === true
-          ? routeCompactionModel(config, modelId, routeEvidence(options, parsed))
-          : routeSelector(modelId);
+      const resolved = routeBoundComboChildModel(config, modelId, options.comboExpectedCodexAccount)
+        ?? (concreteSelection ? routeConcreteModel(config, modelId) : parsed._compactionRequest === true
+          ? routeCompactionModel(config, modelId, routeEvidence(options, parsed)) : routeSelector(modelId));
       // A Pool 2 selector may leave Pool 2 only through an operator-configured cross-provider
       // blocked-model redirect, which the router marks as a credential-domain rewrite. Any other
       // destination means the selector fell through to default resolution, which stays refused.
@@ -1304,11 +1303,12 @@ export async function prepareResponsesRequest(
     && !canPassThroughEncryptedV2AgentTask(route, inboundWire)
   ) {
     let recovered = restoreCachedEncryptedAgentTasks(
-      req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId },
+      req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId, requestRecovery: options.requestTaskRecovery },
     ) > 0;
     unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
       (body as { input?: unknown } | undefined)?.input,
     );
+    const forcedChoiceRefusal = unreadableEncryptedAgentTask && refuseForcedChoiceBeforeRecovery({ body, route, config, req, options, logCtx, policyCandidate: !!policyScope.eligibility }); if (forcedChoiceRefusal) return forcedChoiceRefusal;
     if (unreadableEncryptedAgentTask) try {
       const result = await recoverEncryptedAgentTaskWithResult(
         req,
@@ -1316,7 +1316,7 @@ export async function prepareResponsesRequest(
         agentTaskRecovery,
         config,
         {
-          parentThreadId,
+          parentThreadId, requestRecovery: options.requestTaskRecovery,
           abortSignal: options.abortSignal,
           onSend: hasUnexpandedPreviousResponse ? ({ model, status, durationMs, usage }) => {
             const attempts = recoveryAttempts ??= [];
@@ -1357,7 +1357,7 @@ export async function prepareResponsesRequest(
             "_cursorConversationId",
             "_clientThreadId",
             "_codexOwnThreadId",
-            "_promptCacheKeyIsSharedCohort",
+            "_promptCacheKeyIsSharedCohort", "_promotedPromptCacheSessionId",
             "_cursorClientThreadId",
             "_reasoningReplayScope",
             "_admissionPrincipalId",
@@ -1689,14 +1689,13 @@ export async function prepareResponsesRequest(
   try {
     assertPolicyNormalizedRoute(policyScope, admittedPolicyRoute, route);
     const copilotNegotiationPending = route.providerName === "github-copilot" && route.provider.authMode !== "forward";
-    if (!options.anthropicHostedAdvisorSelection && !copilotNegotiationPending && route.provider.adapter === "openai-chat"
-      && !chatCanPreserveMandatoryToolChoice(parsed._rawBody, route.provider, route.modelId, parsed.context.tools ?? [])) {
-      // Combo children carry the refusal's local identity too, so a compatible sibling target
-      // can still be tried; a direct request keeps the client-facing 400 below.
-      if (policyScope.eligibility || options.comboAttempt) throw new MandatoryToolChoiceUnavailableError();
-      return mandatoryToolChoiceUnavailableResponse();
-    }
+    if (!copilotNegotiationPending) assertMandatoryToolChoice({ parsed, provider: route.provider, modelId: route.modelId, config, req, options, logCtx });
   } catch (error) {
+    // Combo children carry the refusal's local identity too, so a compatible sibling target
+    // can still be tried; a direct request gets the client-facing 400.
+    if (error instanceof MandatoryToolChoiceUnavailableError && !policyScope.eligibility && !options.comboAttempt) {
+      return refuseMandatoryToolChoice(logCtx, options, error.claudeModel);
+    }
     const policyRefusal = policyCandidateRefusalResponse(error);
     if (policyRefusal) return policyRefusal;
     throw error;
@@ -1796,10 +1795,9 @@ export async function prepareResponsesRequest(
   let substituteMainCredential = false;
   let callerAuthHeaders: Headers;
   {
-    // #4778: uploaded files are scoped to the account that issued them, so a conversation
-    // carrying live references must retain its binding across a voluntary quota move. Answered
-    // from the body alone, by the same predicate the refusal guard uses, so the two can never
-    // disagree about which conversations are in scope.
+    const canSkipPool = !previousResponseInputExpanded && !recoveryAttempts?.length
+      && (options.comboAttempt ? !logCtx.comboQuotaOnlyFallback : !!policyScope.eligibility);
+    // #4778: retain the issuing account for uploads using the refusal guard's own predicate.
     const finalAuth = await resolveResponsesCodexAuth(
       req,
       config,
@@ -1810,6 +1808,7 @@ export async function prepareResponsesRequest(
       parsed.options.serviceTier,
       nativeBlue || aliasBlue
         ? blueAccountSelection(nativeBlue ? route.modelId : route.provider.codexDaybreakModel, nativeBlue, logCtx) : undefined,
+      canSkipPool ? parsed._rawBody : undefined,
     );
     if (!finalAuth.ok) return finalAuth.response;
     admissionState.authCtx = finalAuth.authCtx;
@@ -1925,11 +1924,12 @@ export async function prepareResponsesRequest(
       if (daybreakDestination && !routeAllowedByScope(liveScope, daybreakDestination)) {
         return admissionModelDeniedResponse(projectAdmissionModelDeniedLog(new AdmissionModelDeniedError(inboundSelector, daybreakDestination), logCtx));
       }
-      if (!collapsedPick) return undefined;
+      const removedBinding = comboExpectedBindingRemoval(options.comboExpectedCodexAccount, route, liveConfig);
+      if (removedBinding || !collapsedPick) return removedBinding;
       // A pinned continuation must reach the target that issued its calls. Its selector is re-resolved from
       // the live config, and a row that changed or no longer resolves refuses the send.
       if (toolLoopPinnedRoutes.has(route) && (!comboStillHasTarget(liveConfig, collapsedPick.comboId, collapsedPick.target)
-        || !pinnedRouteStillResolves(liveConfig, targetKey(collapsedPick.target), admittedPick?.identity))) {
+        || !pinnedRouteStillResolves(admittedRouteSelectionConfig(liveConfig, route), targetKey(collapsedPick.target), admittedPick?.identity))) {
         return new ComboToolTargetUnavailableError().response();
       }
       // The live target, Combo rule and destination row decide too. The prepared destination's requirement is the

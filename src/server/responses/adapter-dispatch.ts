@@ -81,7 +81,8 @@ import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
 import { isXaiResponsesDestination, resolveProviderTransport } from "../../providers/xai-transport";
 import { resolveCopilotApiBaseUrl } from "../../oauth/github-copilot";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
-import { bindRouteReasoningReplayScope } from "./core-replay";
+import { bindRouteReasoningReplayScope, COMPACT_CONTEXT_UNAVAILABLE_MESSAGE } from "./core-replay";
+import { compactReplayInputSnapshot, routedCompactLacksReadableHistory } from "./compact-readable-guard";
 import {
   AnthropicAccountCooldownError,
   anthropicRoutingFor,
@@ -98,6 +99,7 @@ import {
 } from "../../oauth/generic-account-failover";
 import {
   attemptOpaqueBlobRecovery,
+  rememberVetoedReasoningCiphertextRejection,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
   refusedReasoningEffortDowngrade,
@@ -108,7 +110,7 @@ import { shouldAttemptImageTierRetry } from "../image-retry";
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
 import { formatAdapterUpstreamFailure, openRouterFreeEndpointUnavailable } from "./adapter-failure-message";
 import { consumeComboFailure, exhaustedAnthropicPoolLimit, readQuotaRefusal, recordGenericAccountRefusal } from "./core-combo-failure";
-import { streamingContextOverflowResponse, jsonContextOverflowResponse, lateAttributionLimitResponse, providerContextOverflowExit } from "./context-overflow";
+import { streamingContextOverflowResponse, omitRefusedCompactionImages, jsonContextOverflowResponse, jsonProviderContextOverflowResponse, lateAttributionLimitResponse, providerContextOverflowExit } from "./context-overflow";
 import { OllamaLateAttributionBudgetError } from "../../adapters/ollama-native";
 import { isFixedCodexAccount } from "./core-codex-account";
 import { recordSubagentQuotaFailureForThreadSpawn } from "../../codex/subagent-model-fallback";
@@ -958,9 +960,15 @@ export async function prepareAdapterExchange(
           resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
           config.cacheRetention,
         );
+        const compactGuard = requestContext.options.compactionRecoveryKind === "compaction-v1" && parsed._compactionRequest === true;
+        const compactBefore = compactGuard ? compactReplayInputSnapshot(parsed) : undefined;
         bindRouteReasoningReplayScope({
           parsed, providerName: route.providerName, provider: route.provider, adapterName: transportState.activeAdapter.name,
         });
+        // The rebind can strip refused reasoning for the new key; the rebuilt body must still be readable.
+        if (compactGuard && routedCompactLacksReadableHistory({
+          parsed, provider: route.provider, adapterName: transportState.activeAdapter.name, beforeInput: compactBefore,
+        })) { cleanupUpstreamAbort(); upstream.abort(); return jsonProviderContextOverflowResponse(COMPACT_CONTEXT_UNAVAILABLE_MESSAGE); }
         if (billingHop) sendBudgetState.pendingHopPermit = billingHop.permit;
         const result = await rebuildAndRefetch(recovery,
           billingHop ? () => { if (billingHop.permit?.use() === false) throw new SendBudgetExhaustedError(); } : undefined,
@@ -1006,6 +1014,11 @@ export async function prepareAdapterExchange(
         && !isReplayRefusalResponse(upstreamResponse) && transportState.genericFailoverAccountId) {
         rotateGenericOAuthAccountOn429(config, route.providerName, transportState.genericFailoverAccountId,
           upstreamResponse.headers.get("retry-after"), Date.now(), route.modelId, false);
+      }
+      if (upstreamResponse.status === 400 && isAutomaticReplayBlocked(upstreamResponse)) {
+        await rememberVetoedReasoningCiphertextRejection({
+          response: upstreamResponse, outboundBody: transportState.sameTargetRequest?.body, parsed, signal: upstream.signal,
+        });
       }
       if (isNonReplayableResponse(upstreamResponse)) {
         try {
@@ -1591,11 +1604,19 @@ export async function prepareAdapterExchange(
           );
           // Same contract as the Kiro refusal arm: the replay must carry the replacement
           // account's continuation owner and reasoning scope, never the account that just 429'd.
+          const oauthCompactBefore = requestContext.options.compactionRecoveryKind === "compaction-v1"
+            && parsed._compactionRequest === true ? compactReplayInputSnapshot(parsed) : undefined;
           bindRouteReasoningReplayScope({
             parsed, providerName: route.providerName, provider: route.provider,
             adapterName: transportState.activeAdapter.name,
             oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot,
           });
+          if (oauthCompactBefore && routedCompactLacksReadableHistory({
+            parsed, provider: route.provider, adapterName: transportState.activeAdapter.name, beforeInput: oauthCompactBefore,
+          })) {
+            hop.permit?.release(); cleanupUpstreamAbort(); upstream.abort();
+            return jsonProviderContextOverflowResponse(COMPACT_CONTEXT_UNAVAILABLE_MESSAGE);
+          }
           // The replay IS this hop's send, so hand the reservation down and let the layer that
           // dispatches settle it: `adapterDispatchBudget` spends it on the adapter's first
           // reservation, and the retry helper's reporter settles the external booking.
@@ -1759,20 +1780,20 @@ export async function prepareAdapterExchange(
         upstreamResponse = opaqueBlobRecovery.response;
         continue recovery;
       }
-      if (imageRecovery && upstreamResponse.status === 413) {
+      const summaryNotes = await omitRefusedCompactionImages(parsed, upstreamResponse, upstream.signal);
+      if (!summaryNotes && imageRecovery && upstreamResponse.status === 413) {
         const recovered = await recoverAdapterImageContext(imageRecovery, upstreamResponse, parsed, transportState, upstream.signal, refreshRequestToolAliases);
         if (!recovered) { cleanupUpstreamAbort(); return clientCancelledResponse(); }
         upstreamResponse = recovered;
         break recovery;
       }
-      if (shouldAttemptImageTierRetry({
+      if (summaryNotes || shouldAttemptImageTierRetry({
         status: upstreamResponse.status,
         adapterName: transportState.activeAdapter.name,
         parsed,
         alreadyAttempted: imageRetryAttempted,
       })) {
-        imageRetryAttempted = true;
-        transportState.imageTierBias = 1;
+        if (!summaryNotes) { imageRetryAttempted = true; transportState.imageTierBias = 1; }
         invalidateSameTargetRequest();
         const failedResponse = await retainFailureResponse();
         const result = await rebuildAndRefetch("image-413", undefined, failedResponse);

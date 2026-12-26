@@ -43,6 +43,7 @@ import {
 } from "../config/provider-validation";
 import { providerDestinationConfigError } from "../lib/destination-policy";
 import { gcpCredentialMarkerAccount, vertexAdcCredentialVerified, vertexConfiguredCredentialKind } from "../lib/gcp-adc";
+import { isPassiveRead } from "../lib/passive-read";
 import { selectVertexDiscoveryCredential } from "../providers/google-vertex-model-discovery";
 import { providerEgressConfigError } from "../lib/provider-egress";
 import { providerTlsProfileConfigError } from "../lib/provider-tls-profile";
@@ -956,6 +957,8 @@ export function providerManagementConfigError(
     delete canonicalCandidate.responsesSnapshotRepair;
     // Explicit history-loss opt-in changes request content, never auth or transport identity.
     delete canonicalCandidate.projectResponsesLiteHostedSearchHistory;
+    // Validated operator transport overlay, independent of the canonical auth/endpoint seed.
+    delete canonicalCandidate.upstreamWebsocketCooldown;
     // modelCosts is a user-owned display overlay, not part of the canonical
     // forward seed; it is validated separately below (providerModelCostsConfigError).
     delete canonicalCandidate.modelCosts;
@@ -1114,6 +1117,9 @@ export function providerManagementConfigError(
   if (raw.projectResponsesLiteHostedSearchHistory !== undefined && typeof raw.projectResponsesLiteHostedSearchHistory !== "boolean") {
     return `provider ${name} projectResponsesLiteHostedSearchHistory must be a boolean`;
   }
+  if (raw.upstreamWebsocketCooldown !== undefined && typeof raw.upstreamWebsocketCooldown !== "boolean") {
+    return `provider ${name} upstreamWebsocketCooldown must be a boolean`;
+  }
   if (raw.responsesSnapshotRepair !== undefined && typeof raw.responsesSnapshotRepair !== "boolean") {
     return `provider ${name} responsesSnapshotRepair must be a boolean`;
   }
@@ -1257,6 +1263,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   projectResponsesLiteHostedSearchHistory: "editor",
   dropResponsesReasoningItems: "editor",
   modelReasoningEffortsAuthoritative: "editor",
+  userReasoningEffortModels: "editor",
   decodesNativeCompactionBlobs: "editor",
   supportsNativeCompactionTrigger: "editor",
   supportsNativeCompactEndpoint: "editor",
@@ -1272,6 +1279,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   noProxy: "editor",
   upstreamHttpVersion: "editor",
   upstreamWebsocket: "editor",
+  upstreamWebsocketCooldown: "editor",
   directGeminiWireRenames: "editor",
   googleToolSchemaPolicy: "editor",
   disabled: "editor",
@@ -1529,6 +1537,9 @@ export function parseProviderEditorConfigDTO(value: unknown): ProviderEditorConf
 /** Public dashboard DTO for config.json: provider entries with secrets stripped and documented fields exposed (including `modelCosts`). */
 export function safeConfigDTO(config: OcxConfig): unknown {
   const editor = providerEditorConfigDTO(config);
+  // A Remote Link Child reads this DTO passively (#9865): it never proves a Home credential, and
+  // the web-search bridge URL loses userinfo and query like every other provider URL.
+  const passive = isPassiveRead();
   const providers: Record<string, Record<string, unknown>> = {};
   for (const [name, provider] of Object.entries(config.providers)) {
     const dto: Record<string, unknown> = {
@@ -1538,6 +1549,9 @@ export function safeConfigDTO(config: OcxConfig): unknown {
       ...(provider.authMode === "oauth" ? { knownSubscriptionOAuth: oauthSubscriptionMaker({ ...provider, name }) !== undefined } : {}),
       ...(provider.authMode === "forward" ? { canonicalOpenAiForward: isCanonicalOpenAiForwardProvider(provider) } : {}),
     };
+    if (passive && isPlainDataRecord(dto.webSearchBridge) && typeof dto.webSearchBridge.endpoint === "string") {
+      dto.webSearchBridge = { ...dto.webSearchBridge, endpoint: publicProviderBaseUrl(dto.webSearchBridge.endpoint) };
+    }
     const registry = getProviderRegistryEntry(name);
     const vertex = (provider.adapter === "google" && effectiveGoogleMode(name, provider) === "vertex")
       || (registry?.adapter === "google" && (provider.googleMode ?? registry.googleMode) === "vertex"
@@ -1545,7 +1559,7 @@ export function safeConfigDTO(config: OcxConfig): unknown {
     if (vertex) {
       const key = provider.apiKey;
       dto.vertexCredentialKind = vertexConfiguredCredentialKind(key);
-      if (dto.vertexCredentialKind === "ambient" || dto.vertexCredentialKind === "marker") {
+      if (!passive && (dto.vertexCredentialKind === "ambient" || dto.vertexCredentialKind === "marker")) {
         // Proof is reported only for the credential inference selects: an ambient row with
         // GOOGLE_CLOUD_API_KEY set sends that key, so an ADC token says nothing about it.
         try {

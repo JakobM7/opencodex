@@ -56,7 +56,7 @@ import {
 } from "../../usage/log";
 import { getUsageDebugLogEntries } from "../../usage/debug";
 import { parseUsageTimeWindow, type UsageTimeWindow } from "../../usage/time-range";
-import { USAGE_RANGES, USAGE_SURFACES, parseRange, parseUsageSurface, rangeWindow, type UsageRange, type UsageSummary, type UsageSurface } from "../../usage/summary";
+import { USAGE_RANGES, USAGE_SUMMARY_SHAPE_VERSION, USAGE_SURFACES, parseRange, parseUsageSurface, rangeWindow, type UsageRange, type UsageSummary, type UsageSurface } from "../../usage/summary";
 import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";
 import { getProviderRegistryEntry } from "../../providers/registry";
 import { getDebugLogEntries } from "../../lib/debug-log-buffer";
@@ -71,6 +71,7 @@ import {
 import type { OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
 import { drainAndShutdown } from "../lifecycle";
 import { getRequestLogEntries, queryRequestLogs, type RequestLogEntry } from "../request-log";
+import { listClientDeliveryLiveSnapshots } from "../client-delivery-live";
 import { decodeRequestLogCursor, selectRequestLogPoll } from "../request-log-cursor";
 import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../../usage/cost";
 import { userCostOverlayVersion } from "../../usage/user-cost-overlays";
@@ -82,7 +83,7 @@ import { applySystemEnvToggle } from "../system-env";
 import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostReason, costResult, requestLogDto, stripRegistryOnlyStaticHeaders, fetchAllModels } from "./shared";
 import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
 import type { ManagementContext } from "./context";
-import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
+import { readManagementJsonBody, rethrowManagementBodyTooLarge, readManagementJsonObject } from "./body";
 import {
   discardUsageSummaryCacheEntry,
   getUsageSummaryCacheEntry,
@@ -142,10 +143,16 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     // what /api/logs wants; /api/request-history opts out at its own call sites.
     const logs = queried.logs.map(entry => requestLogDto(entry));
     const poll = selectRequestLogPoll(logs, url.searchParams, cursor);
+    const generatedAt = Date.now();
+    const requestId = url.searchParams.get("requestId")?.trim() || undefined;
+    const rowSelector = (["provider", "conversation", "conversationId", "model", "account", "protocolMode", "status"] as const)
+      .some(key => (url.searchParams.get(key)?.trim() ?? "") !== "");
+    const active = rowSelector ? [] : listClientDeliveryLiveSnapshots({ requestId, now: generatedAt });
     return jsonResponse({
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      generatedAt: Date.now(),
+      generatedAt,
       total,
+      active,
       ...poll,
     });
   }
@@ -184,7 +191,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       cursorClientToolTrace?: unknown;
       reset?: unknown;
     };
-    try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
+    try { body = await readManagementJsonObject(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     if (body.reset === true) return jsonResponse(clearDebugSettings());
     if (body.reset === "debug" || body.reset === "provider") return jsonResponse(clearDebugSetting("debug"));
     if (body.reset === "usage") return jsonResponse(clearDebugSetting("usage"));
@@ -397,6 +404,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         && !filterRequested
         && cached.identityKey === identityKey
         && cached.maxReadBytes === effectiveReadLimit
+        && cached.shapeVersion === USAGE_SUMMARY_SHAPE_VERSION
         && cached.overlayVersion === userCostOverlayVersion()
         && cached.timeZone === observedTimeZone
         && now < cached.freshUntil
@@ -406,7 +414,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       }
       if (cached && !filterRequested) discardUsageSummaryCacheEntry(cacheKey);
       if (filterRequested) {
-        const filteredAggregate = await getFilteredUsageAggregate(filter, window);
+        const filteredAggregate = await getFilteredUsageAggregate(filter, window, req.signal);
         if (sessionGuard) {
           const denied = sessionGuard(ctx, "dashboard");
           if (denied) return expiredUsageSession();
@@ -481,6 +489,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
             revisionKey,
             identityKey: snapshotIdentity,
             maxReadBytes: effectiveReadLimit,
+            shapeVersion: USAGE_SUMMARY_SHAPE_VERSION,
             overlayVersion: aggregate.overlayVersion,
             timeZone: aggregate.timeZone,
             expiresAt: usageSummaryExpiresAt(nextRange, nextSurface, now),

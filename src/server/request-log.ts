@@ -67,6 +67,7 @@ import {
   isKnownCacheAffinityReason,
   isKnownCacheTelemetryProvenance,
   isKnownInboundProtocol,
+  requestKindField,
   isKnownTerminalSource,
   isKnownTransportPhase,
   isKnownUsageSurface,
@@ -86,6 +87,7 @@ import {
   type AttemptRecoveryKind,
   type CacheTelemetryProvenance,
   type PersistedRequestSpend,
+  type DroppedUsageAttempts,
   type PersistedUsageAttempt,
   type PersistedUsageEntry,
   type PersistedClaudeCompatibilityLog,
@@ -123,6 +125,7 @@ import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestBodyField, requestBodyLogField, type RequestBodyEntryField, type RequestBodyLogContext } from "./request-body-facts";
 import { clientDeliveryField } from "../usage/client-delivery";
 import type { ClientDeliveryEntryField, ClientDeliveryLogContext } from "./client-delivery";
+import { clearClientDeliveryLiveForTests, endClientDeliveryLive } from "./client-delivery-live";
 import type {
   CacheDiagnosticDraft,
   CacheDiagnosticFinalFacts,
@@ -149,6 +152,7 @@ export function cacheDiagnosticsObserving(): boolean {
 export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields, InferenceProviderFields, ClientDeliveryLogContext {
   model: string;
   provider: string;
+  requestKind?: PersistedUsageEntry["requestKind"];
   client?: UsageClient;
   /** Bounded product name of an unrecognized client (`usageClientName`); never a raw header. */
   clientName?: string;
@@ -241,6 +245,8 @@ export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorD
   /** Internal: client-facing selector written into response.model; never an upstream observation. */
   responseModelEcho?: string;
   usage?: OcxUsage;
+  /** Wire-observed total token count with no input/output breakdown. */
+  usageTotalOnlyTokens?: number;
   usageLogInputTokens?: number;
   /**
    * The output ceiling this request may actually spend, for the durable spend reservation
@@ -360,6 +366,7 @@ export function rebindCacheDiagnosticBody(
 
 export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField, InferenceProviderFields, ClientDeliveryEntryField {
   requestId: string;
+  requestKind?: PersistedUsageEntry["requestKind"];
   client?: UsageClient;
   clientName?: string;
   /** The logical request this row belongs to (#4546); absent on rows written without a budget. */
@@ -429,6 +436,8 @@ export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDia
   usage?: OcxUsage;
   totalTokens?: number;
   attempts?: PersistedUsageAttempt[];
+  /** Attempts a ledger row had no room for; only on rows read back from the ledger. */
+  droppedAttempts?: DroppedUsageAttempts[];
   /** True when persistence normalization drops any attempt. */
   attemptNormalizationDropped?: boolean;
   /**
@@ -552,6 +561,7 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
     ...(isAnthropicAccountTag(accountTag) ? { accountTag } : {}) })) : entry.attempts;
   return projectErrorDetail({
     requestId: entry.requestId,
+    ...requestKindField(entry.requestKind),
     ...(isLogicalRequestId(entry.logicalRequestId) ? { logicalRequestId: entry.logicalRequestId } : {}),
     timestamp: entry.timestamp,
     model: entry.model,
@@ -597,6 +607,7 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
     ...(entry.usage ? { usage: entry.usage } : {}),
     ...(entry.totalTokens !== undefined ? { totalTokens: entry.totalTokens } : {}),
     ...(attempts !== undefined ? { attempts } : {}),
+    ...(entry.droppedAttempts?.length ? { droppedAttempts: entry.droppedAttempts } : {}),
     ...(entry.attemptNormalizationDropped === true
       ? { attemptNormalizationDropped: true } : {}),
     ...(spend ? { spend } : {}),
@@ -715,6 +726,7 @@ export function addRequestLog(entry: RequestLogEntry) {
   // Same rule as the disk projection below, so /api/logs cannot keep a name usage.jsonl drops.
   const clientName = clientNameField(entry.clientName).clientName;
   if (entry.clientName !== clientName) { const { clientName: _dropped, ...rest } = entry; entry = clientName ? { ...rest, clientName } : rest; }
+  const kind = requestKindField(entry.requestKind);
   if (attemptNormalizationDropped && entry.attemptNormalizationDropped !== true) entry = { ...entry, attemptNormalizationDropped: true };
   // Sanitize ONCE, at the ingress, and use that one value for both destinations.
   //
@@ -732,6 +744,7 @@ export function addRequestLog(entry: RequestLogEntry) {
   const attempts = normalizedAttempts(entry.attempts);
   const attemptsDropped = Array.isArray(entry.attempts) && attempts.length < entry.attempts.length;
   const retained: RequestLogEntry = shadowCallRewrittenFrom === entry.shadowCallRewrittenFrom
+    && entry.requestKind === kind?.requestKind
     && servedModel === entry.servedModel && identity.resolvedModel === entry.resolvedModel
     && program.daybreakProgramOutcome === entry.daybreakProgramOutcome
     && program.daybreakProgramReason === entry.daybreakProgramReason
@@ -742,6 +755,7 @@ export function addRequestLog(entry: RequestLogEntry) {
     : { ...entry, ...(entry.attemptNormalizationDropped === true || attemptsDropped ? { attemptNormalizationDropped: true } : {}),
       ...(shadowCallRewrittenFrom ? { shadowCallRewrittenFrom } : {}) };
   if (!shadowCallRewrittenFrom && retained !== entry) delete retained.shadowCallRewrittenFrom;
+  if (!kind && retained !== entry) delete retained.requestKind;
   if (retained !== entry && !program.daybreakProgramOutcome) delete retained.daybreakProgramOutcome;
   if (retained !== entry && !program.daybreakProgramReason) delete retained.daybreakProgramReason;
   if (retained !== entry) { if (!servedModel) delete retained.servedModel; if (!identity.resolvedModel) delete retained.resolvedModel; }
@@ -769,6 +783,7 @@ export function addRequestLog(entry: RequestLogEntry) {
       : {};
     appendUsageEntry({
       requestId: entry.requestId,
+      ...kind,
       ...(isLogicalRequestId(entry.logicalRequestId) ? { logicalRequestId: entry.logicalRequestId } : {}),
       timestamp: entry.timestamp,
       provider: entry.provider,
@@ -1374,6 +1389,7 @@ function writeFinalRequestLog(
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
+  endClientDeliveryLive(requestId);
   // Mid-stream web-search aborts used to emit response.failed and land as 502/upstream_server_error.
   // Prefer the client-close classification whenever the captured reason says so.
   // A coordinated (attemptStatus) write carries an authoritative outer outcome; skip the heuristic.
@@ -1454,8 +1470,9 @@ function writeFinalRequestLog(
     ? aggregateAttemptUsage(attempts)
     : null;
   const loggedUsage = aggregate?.usage ?? existing.usage;
-  const usageStatus = aggregate?.status ?? existing.status;
-  const totalTokens = aggregate?.totalTokens ?? existing.totalTokens;
+  const totalOnlyTokens = loggedUsage ? undefined : logCtx.usageTotalOnlyTokens;
+  const usageStatus = aggregate?.status ?? (totalOnlyTokens !== undefined ? "reported" : existing.status);
+  const totalTokens = aggregate?.totalTokens ?? (totalOnlyTokens !== undefined ? totalOnlyTokens : existing.totalTokens);
   const spend = requestSpendRecord(logCtx, attempts);
   const durationMs = Date.now() - start;
   logCtx.requestMetricsRecorder?.recordFinalRequest({
@@ -1514,6 +1531,7 @@ function writeFinalRequestLog(
   reportCommittedTerminalCooldown(logCtx, meta, attempts, effectiveStatus);
   addLog(projectErrorDetail({
     requestId,
+    ...requestKindField(logCtx.requestKind),
     ...(isLogicalRequestId(logicalRequestId) ? { logicalRequestId } : {}),
     timestamp: start,
     model: isCombo ? logCtx.requestedModel! : logCtx.model,
@@ -1863,4 +1881,5 @@ export function clearRequestLogsForTests(): void {
   requestLogBytes = 0;
   requestLogsHydratedFromDisk = false;
   requestLogObserversForTests.clear();
+  clearClientDeliveryLiveForTests();
 }

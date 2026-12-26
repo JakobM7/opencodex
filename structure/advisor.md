@@ -1,14 +1,11 @@
 # Advisor Sidecar
 
-The advisor is an OpenCodex-owned expert consultation runtime. A routed worker can consult a
-user-configured expert model WITHOUT any client-side delegation: the proxy injects a synthetic
-`advisor` tool, executes the consultation itself through the routing authority, and reinjects the
-advice so the original worker continues. `src/advisor/` owns the settings resolver, the synthetic
-tool, the sanitized context builder, the loopback consultation executor, and the request plan.
-
-The advisor is distinct from the Codex-owned subagent surface (`subagents.md`): subagents are
-worker-initiated delegation through the collaboration catalog; the advisor is a proxy-side sidecar
-the client never sees. A worker that never spawns anything can still be advised.
+On supported routes, OpenCodex injects a synthetic `advisor` tool, consults the configured expert
+through the routing authority and returns the advice to the original worker. This happens inside
+the proxy without spawning a Codex subagent through the collaboration catalog (`subagents.md`).
+Compatible clients can also request advice explicitly through the `consult_advisor` MCP tool.
+`src/advisor/` owns settings resolution, the synthetic tool, context sanitization, loopback
+consultation and request planning.
 
 ## Optional-subsystem boundary
 
@@ -403,10 +400,10 @@ Without a stable task identity the window applies only to the current request pl
 skips automatic attempts before claiming or reserving an allowance and omits worker reminders.
 Normal and web-search turns withhold the optional synthetic tool. Even when the window was already
 active at the start of the request, a stale synthetic call, including an unowned `default.advisor`
-echo, must not discard the worker's text or caller-owned tools. When a legitimate search continues
-an Anthropic turn, the original assistant blocks are replayed intact; a stale synthetic call gets a
-paired unavailable result without contacting the Advisor. Explicit external CLI and MCP consultations
-remain available under their existing consent and budget checks.
+echo, must not discard the worker's text or caller-owned tools. An Anthropic search continuation replays
+the original assistant blocks intact and pairs stale calls with unavailable results without contacting the Advisor.
+Explicit CLI and MCP retries retain consent and budget checks. External failures with backoff set
+`backoffStartedAt` (Unix ms) and `backoffMs` once. MCP shows the fixed UTC deadline or a duration if out of range.
 
 Adaptive spending state is separate: `src/advisor/budget.ts` reserves attempts in private
 `advisor-budget.sqlite` under the resolved config home, with a SQLite immediate transaction.
@@ -564,7 +561,8 @@ to stay below the 255s HTTP listener idle timeout; `nextCallArguments` (`{ consu
 accepts any nonnegative integer cursor alongside `notifications/progress` heartbeats.
 The MCP bridge maps model-provided `taskId`/`sessionId` values to the budget-only `budgetId` field;
 those values never enter transcript discovery, while explicit `context` remains available. Operator-facing CLI/API callers retain explicit transcript selection.
-The MCP client bounds the local HTTP request and body read to `waitMs` plus one second, combines caller cancellation, and advises polling the same ID after a transport deadline.
+The MCP client shares a deadline of `waitMs` plus one second across CLI preflight, proxy discovery, the local HTTP request and the body read. Caller cancellation applies throughout. The client passes the deadline and cancellation signal to `runtimeBaseUrl` in `src/cli/runtime-api.ts` and stops waiting even if discovery has not settled. A late probe cannot start a request. The authenticated management client uses the verified endpoint without repeating discovery. For both new consultations and polls, the client subtracts elapsed setup time from the proxy wait. A remaining wait of zero requests an immediate result or polling ID. If setup reaches the overall deadline, the client reports that no request was sent. After a transport deadline, a new consultation may still be running. A poll can be retried with the same ID.
+The standalone executable dispatches an exact `advisor mcp` invocation through `src/cli/standalone-entry.ts`. It resolves relative `OPENCODEX_HOME` against the launch directory. A resolution failure surfaces on a tool call. The first consultation or poll runs the normal CLI preflight before authenticated runtime discovery. Other CLI commands and invocations marked as update-restart children use the normal CLI entrypoint.
 Advisor CLI settings output reports MCP reconciliation errors separately from mounted-client trust status; JSON retains the management response.
 The dashboard keeps a failed MCP reconciliation retry available across edits and failed saves, until a response confirms successful reconciliation.
 Choosing automatic client sync enables auto-mount and clears manual selection together; client checkboxes use their client names as accessible labels.

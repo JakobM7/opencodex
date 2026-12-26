@@ -1,3 +1,5 @@
+import { rethrowRequestContainerCapacity } from "./request-container-budget";
+import { withSseIdleKeepalive } from "../lib/sse-idle-keepalive";
 import { rememberSessionInspectorIngress } from "../session-inspector/request-log-hook";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { carryWorkflowRefusal } from "./workflow-refusal";
@@ -14,6 +16,7 @@ import type { FailureVerdictSink } from "../chat/failure-verdict";
  * that need Responses-only behavior keep the Chat -> Responses -> Chat bridge.
  */
 import { FORWARD_HEADERS } from "../adapters/openai-responses";
+import { copyInternalSessionAffinityHeaders } from "../providers/command-code-session";
 import {
   assertChatCompletionsRoutingBody,
   chatRawReasoningVisible,
@@ -70,7 +73,7 @@ import {
   linkRequestSessionLane,
 } from "./request-log-conversation";
 import type { OcxConfig } from "../types";
-import { DecompressedBodyTooLargeError, UnsupportedContentEncodingError, readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
+import { DecompressedBodyTooLargeError, UnsupportedContentEncodingError, markInternalRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
 import {
   addFinalRequestLog,
   cacheDiagnosticsObserving,
@@ -173,6 +176,7 @@ async function readChatBody(req: Request, budget: TranslatorBudget, maxBytes: nu
     return await readJsonRequestBody(req, budget, maxBytes);
   } catch (err) {
     if (isTranslatorBudgetExceededError(err)) throw err;
+    rethrowRequestContainerCapacity(err);
     throw new ChatCompletionsRequestError(err instanceof DecompressedBodyTooLargeError || err instanceof UnsupportedContentEncodingError ? err.message : "Invalid JSON body");
   }
 }
@@ -266,6 +270,7 @@ async function handleChatCompletionsWithBudget(
     // foreign image part is returned by reference and stays byte-identical.
     chatBody = normalizeChatImageParts(rawBody);
   } catch (err) {
+    rethrowRequestContainerCapacity(err);
     const overflow = isTranslatorBudgetExceededError(err);
     const status = overflow ? 413 : err instanceof ChatCompletionsRequestError ? 400 : 500;
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, status, { closeReason: "non_stream" });
@@ -576,9 +581,8 @@ async function handleChatCompletionsWithBudget(
   const agyAcpUnattendedHttpTurn = logIds?.agyAcpUnattendedHttpTurn === true
     || isUnattendedAgyAcpHttpTurn(req.headers, chatBody);
   const headers = new Headers({ "content-type": "application/json" });
-  // Internal bridge metadata; the Go resolver scopes and hashes it before upstream use.
-  const openCodeSession = req.headers.get("x-opencode-session");
-  if (openCodeSession) headers.set("x-opencode-session", openCodeSession);
+  // Internal bridge metadata; adapters/resolvers scope and hash it before upstream use.
+  copyInternalSessionAffinityHeaders(headers, req.headers);
   for (const name of FORWARD_HEADERS) {
     if (routeMayChangeCredentialDomain && (name === "authorization" || name === "chatgpt-account-id")) continue;
     if (name === "authorization" && !callerAuthorizationRoute) continue;
@@ -639,7 +643,7 @@ async function handleChatCompletionsWithBudget(
     headers,
     body: internalBodyJson,
   });
-  linkRequestSessionLane(req, internalReq);
+  linkRequestSessionLane(req, markInternalRequestBody(internalReq));
 
   const finalizeNativeLog = createFinalRequestLog(logIds, logCtx).finish;
   const upstream = await handleResponses(internalReq, config, logCtx, {
@@ -660,6 +664,7 @@ async function handleChatCompletionsWithBudget(
     abortSignal: req.signal,
     // Body is Responses-shaped by now, but the client spoke Chat Completions.
     inboundWire: "chat",
+    clientUserAgent: req.headers.get("user-agent"),
     chatInstructionImage: chatHasInstructionImage(chatBody),
     chatRawReasoningVisible: rawReasoningVisible,
     // A Chat caller may send an explicit empty `tools` array — a deny-all declaration the
@@ -872,7 +877,7 @@ async function handleChatCompletionsWithBudget(
     if (stream) {
       // Stream failures surface as an error SSE frame then abort the body — never a
       // success completion that embeds `[error] ...` + clean [DONE].
-      return new Response(chatSse, {
+      return new Response(withSseIdleKeepalive(chatSse), {
         status: 200,
         headers: {
           "Content-Type": "text/event-stream; charset=utf-8",
