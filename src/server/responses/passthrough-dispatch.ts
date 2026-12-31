@@ -17,6 +17,7 @@ import { requestPacingOverloadResponse } from "./pacing-overload";
 import { recordDistributedResponseFailure } from "../../providers/api-key-response-ownership";
 import { createSteeringSettingsNormalizer } from "./native-steering-policy";
 import { nativeResponseControlEligible } from "./native-response-control";
+import { codexWsConnectionCaller } from "./codex-ws-incremental";
 import { resolveContextPrincipal } from "../auth-cors";
 import { NativeInjectionReplay } from "./native-injection-replay";
 import { NativeSteeringReplay } from "./native-steering-replay";
@@ -283,7 +284,9 @@ export async function preparePassthroughExchange(
   const { config, logCtx, options, req } = requestContext;
   // Read at each physical send: failover may move this request to another pool account.
   const accountRoute = () => codexPoolAccountRoute(config, admissionState.authCtx);
-  const codexWsCaller = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission));
+  const codexWsCaller = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission))
+    ?? (options.inboundTransport === "websocket" && options.admission?.kind === "loopback" && !options.replayPrincipal
+      ? codexWsConnectionCaller(options.replayScope, req.headers.get("thread-id") ?? undefined) : undefined);
   const codexWsCooldown = new CodexWsCooldownTurn(codexWsCaller);
   const {
     route,

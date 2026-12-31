@@ -7,8 +7,13 @@ state behind the default-off `codexWsIncrementalUpload` switch. The process flag
 `src/config/codex-ws-incremental-setting.ts`, so config loading never reaches the Responses
 transport from a Child or Hub client; the transport subscribes to clear its state on disable.
 It implies cross-turn reuse for requests with a resolved data-plane caller principal.
-Unidentified requests, including keyless loopback requests, use one-shot sockets and neither
-send a delta nor retain a prefix. Caller identity comes from admission, never the request body.
+For keyless loopback WebSockets a live, thread-matched connection replay scope selects
+a server-generated pool tag. This tag is independent of the replay owner and confers no
+principal privileges. A reconnect always gets another tag. Unidentified HTTP requests
+cannot retain or reuse a prefix. When compression and incremental uploads are both on,
+eligible full creates without a pool reservation or a usable continuation on a reused
+socket fall back before dispatch to the ordinary HTTP compression path. Native controls
+and client-owned continuations are excluded. A new pooled socket seeds its first prefix.
 Ordinary canonical ChatGPT creates can send only newly
 appended input and the acknowledged response ID when the envelope and full prefix match.
 Previously sent input items must match every field of the adapter-prepared input. Only

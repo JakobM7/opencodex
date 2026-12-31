@@ -27,6 +27,7 @@ import { CODEX_RESPONSES_HTTP_URL, CODEX_RESPONSES_WS_URL, CODEX_WS_FRAME_HEADER
 import { codexWsExchange } from "./codex-ws-exchange";
 import { TURN_STATE_BINDING_INIT } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
+import { currentUpstreamRequestCompression, MIN_COMPRESSIBLE_BODY_BYTES, MAX_BACKGROUND_COMPRESSIBLE_BODY_BYTES } from "./request-compression";
 import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
 import type { AttemptWsFallback } from "../../usage/attempt-wire";
 import { markAttemptWire } from "./attempt-wire-marks";
@@ -272,6 +273,13 @@ export async function codexWsUpstreamFetch(
     cooldownSettled = true;
     if (cooldownDecision) codexWsCooldown.settle(cooldownDecision, outcome);
   };
+  // A cold pooled connection can seed future deltas. A one-shot connection cannot.
+  // Never switch stateful controls or a client-owned continuation to HTTP here.
+  const compressibleBytes = prepared.canonical && prepared.replayableOverHttp && !control
+    && codexWsIncrementalUploadEnabled() && currentUpstreamRequestCompression() !== "off"
+    && typeof init.body === "string" && !headers["content-encoding"] ? Buffer.byteLength(init.body) : 0;
+  const preferCompressed = compressibleBytes >= MIN_COMPRESSIBLE_BODY_BYTES
+    && compressibleBytes <= MAX_BACKGROUND_COMPRESSIBLE_BODY_BYTES;
   let session: CodexWsSession;
   let frameGuard = beforeDispatch;
   try {
@@ -323,6 +331,10 @@ export async function codexWsUpstreamFetch(
       settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
       return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
     }
+    if (!pooled && preferCompressed) {
+      settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
+      return wsFellBack(sseFallback(url, init), "session-unavailable");
+    }
     session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
     if (!session.busy && !session.reserve()) {
       session.dispose();
@@ -337,6 +349,12 @@ export async function codexWsUpstreamFetch(
   // the final frame at open, when even a cold connection has validated its handshake.
   const incrementalEligible = codexWsIncrementalUploadEnabled() && prepared.canonical && !control && caller !== undefined;
   const incrementalPlan = incrementalEligible ? prepareIncrementalFrame(session, frameText, caller) : undefined;
+  if (preferCompressed && (!incrementalPlan || (!incrementalPlan.delta && (session.reused || !incrementalPlan.retainable)))) {
+    // No bytes dispatched yet. Retire the reservation before entering the normal HTTP send path.
+    session.dispose();
+    settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
+    return wsFellBack(sseFallback(url, init), "session-unavailable");
+  }
   const outboundPrepared = incrementalPlan ? { ...prepared, frameText: incrementalPlan.frameText } : prepared;
   let exchange: Promise<Response>;
   try {

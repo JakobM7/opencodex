@@ -1,3 +1,6 @@
+import { mintConnectionReplayScope, releaseConnectionReplayScope } from '../../src/responses/state';
+import { bindUpstreamRequestCompressionConfig } from '../../src/server/responses/request-compression';
+import { codexWsConnectionCaller } from '../../src/server/responses/codex-ws-incremental';
 import { test, expect, beforeEach, afterAll } from 'bun:test';
 import { prepareIncrementalFrame, completeIncrementalFrame as complete,
   setCodexWsIncrementalUpload as enable, forgetIncrementalSession as forget,
@@ -458,6 +461,76 @@ const wsInit = (input: any[], request: string): RequestInit => ({ method: 'POST'
   headers: { authorization: 'Bearer fixture', 'chatgpt-account-id': 'fixture-account',
     'thread-id': 'thread-1', 'x-client-request-id': request },
   body: JSON.stringify({ ...envelope, type: undefined, stream: true, input }) });
+
+test('only the same live loopback socket and thread can continue an anonymous upload', async () => {
+  await withRecordingSockets(async () => {
+    const scope = mintConnectionReplayScope('thread-1')!;
+    const reconnect = mintConnectionReplayScope('thread-1')!;
+    try {
+      const key = (s: typeof scope, thread = 'thread-1') => codexWsConnectionCaller(s, thread);
+      expect(key(scope, 'other')).toBeUndefined();
+      expect(key(scope)).toBeDefined();
+      expect(key(scope)).not.toBe(key(reconnect));
+      const first = [message('user', 'first local turn')];
+      const next = message('user', 'next');
+      const follow = [...first, answer, next];
+      for (const [s, input] of [[scope, first], [reconnect, follow], [scope, follow]] as const) {
+        const send = providerFetch({ adapter: 'openai-responses', baseUrl: CODEX_URL }, '1.4.4',
+          { providerName: 'openai', codexWsCaller: key(s) });
+        expect(await (await send(CODEX_URL, wsInit(input, 'local'))).text()).toContain('response.completed');
+      }
+      expect(RecordingSocket.all.map(socket => socket.frames.length)).toEqual([2, 1]);
+      expect(RecordingSocket.all[0]!.frames[1]!.input).toEqual([next]);
+      expect(RecordingSocket.all[1]!.frames[0]!.input).toEqual(follow);
+    } finally {
+      releaseConnectionReplayScope(scope);
+      releaseConnectionReplayScope(reconnect);
+    }
+    expect(codexWsConnectionCaller(scope, 'thread-1')).toBeUndefined();
+  });
+});
+
+test('compressed HTTP replaces an unshareable full create before sending on a socket', async () => {
+  await withRecordingSockets(async () => {
+    bindUpstreamRequestCompressionConfig({ upstreamRequestCompression: 'zstd' });
+    const calls: RequestInit[] = [];
+    const fallback = (async (_url, init) => { calls.push(init!); return new Response('ok'); }) as typeof fetch;
+    try {
+      const full = wsInit([message('user', 'text'.repeat(1024))], 'anon');
+      const response = await codexWsUpstreamFetch(CODEX_URL, full, fallback, '1.4.4');
+      expect(await response.text()).toBe('ok');
+      expect(calls.map(c => c.body)).toEqual([full.body]);
+      expect(RecordingSocket.all).toHaveLength(0);
+      const tiny = wsInit([message('user', 'small')], 'small');
+      await (await codexWsUpstreamFetch(CODEX_URL, tiny, fallback, '1.4.4')).text();
+      expect(RecordingSocket.all).toHaveLength(1);
+      expect(calls).toHaveLength(1);
+    } finally { bindUpstreamRequestCompressionConfig(null); }
+  });
+});
+
+test('a changed prefix uses HTTP exactly once, while an exact follow-up still sends a delta', async () => {
+  await withRecordingSockets(async () => {
+    bindUpstreamRequestCompressionConfig({ upstreamRequestCompression: 'zstd' });
+    const calls: RequestInit[] = [];
+    const fallback = (async (_url, init) => { calls.push(init!); return new Response('compressed path'); }) as typeof fetch;
+    const run = async (input: any[]) => (await codexWsUpstreamFetch(CODEX_URL, wsInit(input, 'turn'), fallback, '1.4.4',
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, ALICE)).text();
+    try {
+      const first = message('user', 'prefix'.repeat(500));
+      const next = message('user', 'next');
+      await run([first]);
+      await run([first, answer, next]);
+      expect(RecordingSocket.all[0]!.frames[1]!.input).toEqual([next]);
+      const changed = [message('user', 'different'.repeat(500))];
+      expect(await run(changed)).toBe('compressed path');
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(String(calls[0]!.body)).input).toEqual(changed);
+      expect(RecordingSocket.all.map(s => s.frames.length)).toEqual([2]);
+      expect(RecordingSocket.all[0]!.readyState).toBe(3);
+    } finally { bindUpstreamRequestCompressionConfig(null); }
+  });
+});
 
 test('keyless loopback requests each use a one-shot socket and send a full create', async () => {
   await withRecordingSockets(async () => {

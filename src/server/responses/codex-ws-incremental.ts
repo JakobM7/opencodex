@@ -1,6 +1,7 @@
 // Send only new input on acknowledged, account-bound native Codex WebSocket continuations.
 // Only an explicit cache-miss refusal of a proxy delta permits full-create recovery.
 import { codexWsIncrementalUploadEnabled, onCodexWsIncrementalUploadDisabled } from "../../config/codex-ws-incremental-setting";
+import { connectionReplayScopeForThread, type ConnectionReplayScope } from "../../responses/state/connection-scope";
 import { parseMediaDataUrl } from "../../lib/media-data-url";
 import { audioContentFromRaw } from "../../responses/audio";
 export { codexWsIncrementalUploadEnabled, setCodexWsIncrementalUpload } from "../../config/codex-ws-incremental-setting";
@@ -108,6 +109,19 @@ function envelopeKey(body: Obj): string {
  */
 export function codexWsCallerKey(principal: string | undefined): string | undefined {
   return principal ? `principal:${principal}` : undefined;
+}
+// Separate from the replay owner and from authenticated principals. A connection tag
+// only partitions outgoing sockets. It is never forwarded or used for authorization.
+const connectionCallers = new WeakMap<ConnectionReplayScope, string>();
+export function codexWsConnectionCaller(scope: ConnectionReplayScope | undefined, thread: string | undefined): string | undefined {
+  const live = connectionReplayScopeForThread(scope, thread);
+  if (!live || !codexWsIncrementalUploadEnabled()) return undefined;
+  let tag = connectionCallers.get(live);
+  if (!tag) {
+    tag = `socket:${crypto.randomUUID()}`;
+    connectionCallers.set(live, tag);
+  }
+  return tag;
 }
 export type IncrementalPlan = { session: object; caller: string; frameText: string; fullFrameText: string; fullBytes: number; sentBytes: number;
   delta: boolean; envelope: string; items: string[]; retainable: boolean };
