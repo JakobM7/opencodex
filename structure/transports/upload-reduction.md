@@ -16,6 +16,9 @@ socket fall back before dispatch to the ordinary HTTP compression path. Native c
 and client-owned continuations are excluded. A new pooled socket seeds its first prefix.
 Ordinary canonical ChatGPT creates can send only newly
 appended input and the acknowledged response ID when the envelope and full prefix match.
+Codex sets a fresh 13-digit millisecond timestamp in `client_metadata.x-codex-ws-stream-request-start-ms`
+for each stream. Only the envelope comparison drops this timestamp. The outbound frame
+keeps the current value. Malformed timestamps and unknown metadata still participate in comparison.
 Previously sent input items must match every field of the adapter-prepared input. Only
 positions from acknowledged output use output-to-input normalization for provider-issued
 item IDs, status, selected turn metadata and empty content fields. Ciphertext, call IDs,

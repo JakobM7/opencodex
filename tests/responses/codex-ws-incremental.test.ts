@@ -29,6 +29,30 @@ function seed(session: object, input = [message('user', 'prefix')]) {
   complete(plan, { id: 'resp-original', status: 'completed', output: [answer] });
   return input;
 }
+test('Codex stream start time changes on every tool round without changing its prefix', () => {
+  const stamp = 'x-codex-ws-stream-request-start-ms';
+  const first = message('user', 'prefix'.repeat(500));
+  const next = message('user', 'next');
+  const metadata = { ...envelope.client_metadata, root_turn_id: 'root', [stamp]: '1798900000000' };
+  const current = { ...metadata, [stamp]: '1798900000123' };
+  const follow = [first, answer, next];
+  function afterFirst(input: any[], extras: Record<string, unknown>) {
+    const session = {};
+    complete(prepare(session, frame([first], { client_metadata: metadata }))!,
+      { id: 'resp-first', status: 'completed', output: [answer] });
+    return prepare(session, frame(input, extras))!;
+  }
+  const plan = afterFirst(follow, { client_metadata: current });
+  expect(plan.delta).toBe(true);
+  expect(JSON.parse(plan.frameText)).toEqual({ ...envelope, client_metadata: current,
+    previous_response_id: 'resp-first', input: [next] });
+  expect(afterFirst(follow, { client_metadata: { ...current, [stamp]: 'invalid' } }).delta).toBe(false);
+  expect(afterFirst(follow, { client_metadata: { ...current, root_turn_id: 'other' } }).delta).toBe(false);
+  expect(afterFirst(follow, { client_metadata: { ...current, unknown: 'changed' } }).delta).toBe(false);
+  expect(afterFirst(follow, { client_metadata: current, instructions: 'different' }).delta).toBe(false);
+  expect(afterFirst([message('user', 'edited'), answer, next], { client_metadata: current }).delta).toBe(false);
+});
+
 test('only acknowledged output anchors an exact prefix and new turn metadata permits delta', () => {
   const session = {}; const input = seed(session);
   const plan = prepare(session, frame([...input, message('assistant', 'hello'), message('user', 'next')],
